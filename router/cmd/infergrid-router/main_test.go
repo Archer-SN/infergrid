@@ -277,3 +277,28 @@ func TestRouterLifecycleServesSSEMetricsAndDrainsGracefully(t *testing.T) {
 		t.Fatalf("router graceful shutdown returned error: %v", err)
 	}
 }
+
+func TestEnsureLiveContextFallbackOnExpiredParent(t *testing.T) {
+	t.Parallel()
+
+	// Active parent context is returned unchanged.
+	activeCtx, activeCancel := context.WithTimeout(context.Background(), time.Minute)
+	defer activeCancel()
+	gotActive, cancelActive := ensureLiveContext(activeCtx, 2*time.Second)
+	defer cancelActive()
+	if gotActive != activeCtx {
+		t.Fatal("expected active context to be returned unchanged")
+	}
+
+	// Expired parent context receives a fresh bounded fallback context.
+	expiredCtx, expiredCancel := context.WithCancel(context.Background())
+	expiredCancel()
+	gotFallback, cancelFallback := ensureLiveContext(expiredCtx, 2*time.Second)
+	defer cancelFallback()
+	if gotFallback.Err() != nil {
+		t.Fatalf("expected live fallback context, got Err() = %v", gotFallback.Err())
+	}
+	if _, hasDeadline := gotFallback.Deadline(); !hasDeadline {
+		t.Fatal("expected fallback context to have a bounded deadline")
+	}
+}

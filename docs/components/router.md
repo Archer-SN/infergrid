@@ -207,8 +207,8 @@ Every supported environment variable overrides both built-in defaults and YAML f
 | `:8080` | `POST /v1/chat/completions` | Policy-routed OpenAI chat completions proxy (streaming SSE & non-streaming JSON) |
 | `:8080` | `POST /v1/completions` | Policy-routed OpenAI text completions proxy (streaming SSE & non-streaming JSON) |
 | `:8080` | `GET /v1/models` | Proxies to first healthy non-circuit-broken backend (1 pre-first-byte retry; `503` if none) |
-| `:8080` | `GET /healthz` | Liveness probe: `200 OK` normally, `503 Service Unavailable` once graceful shutdown draining begins |
-| `:8080` | `GET /readyz` | Readiness probe: `200 OK` iff not draining **and** $\ge 1$ discovered endpoint is currently available (`IsAvailable == true`); `503` otherwise |
+| `:8080` | `GET, HEAD /healthz` | Liveness probe: `200 OK` normally, `503 Service Unavailable` once graceful shutdown draining begins |
+| `:8080` | `GET, HEAD /readyz` | Readiness probe: `200 OK` iff not draining **and** $\ge 1$ discovered endpoint is currently available (`IsAvailable == true`); `503` otherwise |
 | `:9090` | `GET /metrics` | Isolated Prometheus text exposition for all `infergrid_router_*` metrics |
 
 ### Custom Control & Observability Headers

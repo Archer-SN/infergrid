@@ -313,7 +313,7 @@ func (h *Handler) handleModels(w http.ResponseWriter, r *http.Request) {
 				}
 				return
 			}
-			h.breaker.RecordFailure(ep.ID)
+			h.recordBreakerFailure(ep.ID)
 			if isResponseHeaderTimeout(err) {
 				writeOpenAIError(w, http.StatusGatewayTimeout, "timeout_error", "upstream backend timed out waiting for response headers")
 				return
@@ -327,7 +327,7 @@ func (h *Handler) handleModels(w http.ResponseWriter, r *http.Request) {
 		if resp.StatusCode == http.StatusBadGateway || resp.StatusCode == http.StatusServiceUnavailable {
 			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4<<10))
 			_ = resp.Body.Close()
-			h.breaker.RecordFailure(ep.ID)
+			h.recordBreakerFailure(ep.ID)
 			lastStatus = resp.StatusCode
 			lastErr = nil
 			excluded[ep.ID] = struct{}{}
@@ -342,13 +342,13 @@ func (h *Handler) handleModels(w http.ResponseWriter, r *http.Request) {
 
 		switch {
 		case resp.StatusCode >= 500:
-			h.breaker.RecordFailure(ep.ID)
+			h.recordBreakerFailure(ep.ID)
 		case upstreamErr != nil && r.Context().Err() == nil:
-			h.breaker.RecordFailure(ep.ID)
+			h.recordBreakerFailure(ep.ID)
 		case upstreamErr != nil:
 			h.breaker.CancelProbe(ep.ID)
 		default:
-			h.breaker.RecordSuccess(ep.ID)
+			h.recordBreakerSuccess(ep.ID)
 		}
 		return
 	}
@@ -444,6 +444,7 @@ func (h *Handler) handleInference(w http.ResponseWriter, r *http.Request) {
 			streamSpan.SetStatus(codes.Error, buildErr.Error())
 			streamSpan.End()
 			rootSpan.SetStatus(codes.Error, buildErr.Error())
+			h.recordRequest(policy, replicaID, http.StatusInternalServerError)
 			writeOpenAIError(w, http.StatusInternalServerError, "server_error", "failed to construct upstream request")
 			return
 		}
@@ -459,6 +460,8 @@ func (h *Handler) handleInference(w http.ResponseWriter, r *http.Request) {
 				streamSpan.SetStatus(codes.Error, "downstream client context ended")
 				streamSpan.End()
 				if errors.Is(r.Context().Err(), context.DeadlineExceeded) {
+					rootSpan.RecordError(doErr)
+					rootSpan.SetStatus(codes.Error, "downstream client deadline exceeded")
 					h.recordRequest(policy, replicaID, http.StatusGatewayTimeout)
 					h.observeE2ELatency(policy, replicaID, time.Since(reqStart))
 					writeOpenAIError(w, http.StatusGatewayTimeout, "timeout_error", "request deadline exceeded while waiting for upstream backend")
@@ -466,7 +469,7 @@ func (h *Handler) handleInference(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 
-			h.breaker.RecordFailure(replicaID)
+			h.recordBreakerFailure(replicaID)
 			h.releaseDecision(decision)
 			streamSpan.RecordError(doErr)
 			streamSpan.SetStatus(codes.Error, doErr.Error())
@@ -498,7 +501,7 @@ func (h *Handler) handleInference(w http.ResponseWriter, r *http.Request) {
 		if resp.StatusCode == http.StatusBadGateway || resp.StatusCode == http.StatusServiceUnavailable {
 			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4<<10))
 			_ = resp.Body.Close()
-			h.breaker.RecordFailure(replicaID)
+			h.recordBreakerFailure(replicaID)
 			h.releaseDecision(decision)
 			streamSpan.SetAttributes(attribute.Int("http.status_code", resp.StatusCode))
 			streamSpan.SetStatus(codes.Error, fmt.Sprintf("upstream returned retryable status %d", resp.StatusCode))
@@ -586,7 +589,7 @@ func (h *Handler) forwardCommittedResponse(
 	case resp.StatusCode >= 200 && resp.StatusCode < 300:
 		if upstreamErr != nil {
 			if r.Context().Err() == nil {
-				h.breaker.RecordFailure(replicaID)
+				h.recordBreakerFailure(replicaID)
 			} else {
 				h.breaker.CancelProbe(replicaID)
 			}
@@ -594,19 +597,19 @@ func (h *Handler) forwardCommittedResponse(
 			streamSpan.SetStatus(codes.Error, upstreamErr.Error())
 			rootSpan.SetStatus(codes.Error, upstreamErr.Error())
 		} else {
-			h.breaker.RecordSuccess(replicaID)
-			if downstreamErr == nil && h.tracker != nil && len(blocks) > 0 {
-				h.tracker.Record(replicaID, blocks)
+			h.recordBreakerSuccess(replicaID)
+			if downstreamErr == nil {
+				h.recordPrefixBlocks(replicaID, blocks)
 			}
 		}
 	case resp.StatusCode >= 500:
-		h.breaker.RecordFailure(replicaID)
+		h.recordBreakerFailure(replicaID)
 		streamSpan.SetStatus(codes.Error, fmt.Sprintf("upstream returned status %d", resp.StatusCode))
 		rootSpan.SetStatus(codes.Error, fmt.Sprintf("upstream returned status %d", resp.StatusCode))
 	default:
 		// 4xx/3xx responses indicate a healthy backend rejecting or redirecting
 		// the request rather than a backend fault.
-		h.breaker.RecordSuccess(replicaID)
+		h.recordBreakerSuccess(replicaID)
 	}
 
 	h.recordRequest(policy, replicaID, resp.StatusCode)
@@ -791,10 +794,35 @@ func (h *Handler) isDiscoveredReplica(replicaID string) bool {
 	return false
 }
 
+func (h *Handler) recordBreakerFailure(replicaID string) {
+	if !h.isDiscoveredReplica(replicaID) {
+		return
+	}
+	h.breaker.RecordFailure(replicaID)
+}
+
+func (h *Handler) recordBreakerSuccess(replicaID string) {
+	if !h.isDiscoveredReplica(replicaID) {
+		return
+	}
+	h.breaker.RecordSuccess(replicaID)
+}
+
+func (h *Handler) recordPrefixBlocks(replicaID string, blocks []uint64) {
+	if h.tracker == nil || len(blocks) == 0 || !h.isDiscoveredReplica(replicaID) {
+		return
+	}
+	h.tracker.Record(replicaID, blocks)
+}
+
 func (h *Handler) writeUpstreamFailureError(w http.ResponseWriter, lastStatus int, lastErr error) int {
 	switch {
 	case lastErr != nil && isTimeoutError(lastErr):
-		writeOpenAIError(w, http.StatusGatewayTimeout, "timeout_error", "upstream backend timed out waiting for response headers")
+		msg := "upstream backend timed out waiting for response headers"
+		if isDialError(lastErr) {
+			msg = "upstream backend dial timed out"
+		}
+		writeOpenAIError(w, http.StatusGatewayTimeout, "timeout_error", msg)
 		return http.StatusGatewayTimeout
 	case lastStatus == http.StatusServiceUnavailable:
 		writeOpenAIError(w, http.StatusServiceUnavailable, "server_error", "upstream backend service unavailable")
@@ -956,14 +984,13 @@ func isEventStream(contentType string) bool {
 	return strings.HasPrefix(strings.ToLower(strings.TrimSpace(contentType)), "text/event-stream")
 }
 
-func isResponseHeaderTimeout(err error) bool {
-	if err == nil {
-		return false
-	}
-	// Dial timeouts wrap *net.OpError with Op=="dial"; treat those as
-	// pre-first-byte connection errors eligible for retry.
+func isDialError(err error) bool {
 	var opErr *net.OpError
-	if errors.As(err, &opErr) && opErr.Op == "dial" {
+	return errors.As(err, &opErr) && opErr.Op == "dial"
+}
+
+func isResponseHeaderTimeout(err error) bool {
+	if err == nil || isDialError(err) {
 		return false
 	}
 	return isTimeoutError(err)

@@ -1387,3 +1387,126 @@ func TestProxyClientCancellationReleasesHalfOpenProbe(t *testing.T) {
 		t.Fatalf("expected breaker to stay HalfOpen after client abort, got %v", breaker.State("r0"))
 	}
 }
+
+func TestProxyDrainingStreamAfterReplicaRetirementDoesNotResurrectState(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name string
+		mode string // "500", "broken_sse", "200"
+	}{
+		{name: "draining 500 after retirement", mode: "500"},
+		{name: "draining broken SSE after retirement", mode: "broken_sse"},
+		{name: "draining 200 after retirement", mode: "200"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			const retiredID = "vllm-retiring"
+			inFlightCh := make(chan struct{})
+			releaseCh := make(chan struct{})
+
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if tc.mode == "broken_sse" {
+					w.Header().Set("Content-Type", "text/event-stream")
+					w.Header().Set("Content-Length", "500")
+					w.WriteHeader(http.StatusOK)
+					_, _ = io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"chunk\"}}]}\n\n")
+					w.(http.Flusher).Flush()
+					close(inFlightCh)
+					<-releaseCh
+					if hj, ok := w.(http.Hijacker); ok {
+						if conn, _, err := hj.Hijack(); err == nil {
+							_ = conn.Close()
+						}
+					}
+					return
+				}
+
+				close(inFlightCh)
+				<-releaseCh
+				w.Header().Set("Content-Type", "application/json")
+				if tc.mode == "500" {
+					w.WriteHeader(http.StatusInternalServerError)
+					_, _ = io.WriteString(w, `{"error":{"message":"oom","type":"server_error"}}`)
+					return
+				}
+				w.WriteHeader(http.StatusOK)
+				_, _ = io.WriteString(w, `{"id":"drained-ok","choices":[{"text":"done"}]}`)
+			}))
+			defer srv.Close()
+
+			cfg := config.Default()
+			cfg.Proxy.CircuitFailureThreshold = 1
+
+			tel, err := telemetry.New(context.Background(), cfg.Telemetry)
+			if err != nil {
+				t.Fatalf("telemetry.New: %v", err)
+			}
+			t.Cleanup(func() { _ = tel.Shutdown(context.Background()) })
+
+			disc := newFakeDiscovery(discovery.Endpoint{ID: retiredID, Address: srv.URL})
+			tracker := prefix.NewTracker(cfg.Prefix)
+			sched := scheduler.New(cfg.Scoring, nil, tracker)
+			breaker := NewBreaker(cfg.Proxy, func(replicaID string, state BreakerState) {
+				tel.SetCircuitBreakerState(replicaID, int(state))
+			})
+			tel.SetCircuitBreakerState(retiredID, int(StateClosed))
+
+			h := NewHandler(Dependencies{
+				Config:    cfg,
+				Discovery: disc,
+				Scheduler: sched,
+				Tracker:   tracker,
+				Breaker:   breaker,
+				Telemetry: tel,
+			})
+
+			body := `{"model":"qwen-7b","prompt":"` + strings.Repeat("shared retiring prefix block ", 10) + `"}`
+			rec := httptest.NewRecorder()
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				req := httptest.NewRequest(http.MethodPost, "/v1/completions", strings.NewReader(body))
+				req.Header.Set("Content-Type", "application/json")
+				h.ServeHTTP(rec, req)
+			}()
+
+			// Wait until request is actively in flight on the backend, then retire the replica.
+			<-inFlightCh
+			disc.SetEndpoints()
+			tracker.RemoveReplica(retiredID)
+			sched.RemoveReplica(retiredID)
+			breaker.RemoveReplica(retiredID)
+			tel.RemoveReplicaMetrics(retiredID)
+
+			// Let the draining stream complete after retirement.
+			close(releaseCh)
+			<-done
+
+			// Assert breaker map has NO resurrected orphaned entry.
+			breaker.mu.Lock()
+			_, breakerExists := breaker.replicas[retiredID]
+			breaker.mu.Unlock()
+			if breakerExists {
+				t.Fatalf("draining %s resurrected orphaned entry in breaker.replicas for %q", tc.mode, retiredID)
+			}
+
+			// Assert prefix tracker has NO resurrected blocks.
+			if got := tracker.CachedBlocks(retiredID); got != 0 {
+				t.Fatalf("draining %s resurrected %d prefix blocks for retired replica %q", tc.mode, got, retiredID)
+			}
+
+			// Assert Prometheus gauges were NOT resurrected.
+			fams := scrapeTelemetry(t, tel)
+			if m := findMetric(fams["infergrid_router_circuit_breaker_state"], map[string]string{"replica": retiredID}); m != nil {
+				t.Fatalf("draining %s resurrected circuit_breaker_state gauge for retired replica: %v", tc.mode, m)
+			}
+			if m := findMetric(fams["infergrid_router_backend_inflight"], map[string]string{"replica": retiredID}); m != nil {
+				t.Fatalf("draining %s resurrected backend_inflight gauge for retired replica: %v", tc.mode, m)
+			}
+		})
+	}
+}

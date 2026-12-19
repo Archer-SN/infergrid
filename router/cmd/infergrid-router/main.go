@@ -25,6 +25,8 @@ import (
 	"github.com/Archer-SN/infergrid/router/internal/telemetry"
 )
 
+const fallbackShutdownTimeout = 5 * time.Second
+
 func main() {
 	configPath := flag.String("config", "", "path to optional YAML configuration file")
 	flag.Parse()
@@ -161,7 +163,12 @@ func startRouter(ctx context.Context, cfg config.Config, logger *slog.Logger) (*
 	})
 	sched := scheduler.New(cfg.Scoring, scraper, tracker)
 	breaker := proxy.NewBreaker(cfg.Proxy, func(replicaID string, state proxy.BreakerState) {
-		tel.SetCircuitBreakerState(replicaID, int(state))
+		for _, ep := range provider.Endpoints() {
+			if ep.ID == replicaID {
+				tel.SetCircuitBreakerState(replicaID, int(state))
+				return
+			}
+		}
 	})
 	handler := proxy.NewHandler(proxy.Dependencies{
 		Config:    cfg,
@@ -308,10 +315,16 @@ func startRouter(ctx context.Context, cfg config.Config, logger *slog.Logger) (*
 			errs = append(errs, fmt.Errorf("shutdown proxy server: %w", err))
 			_ = proxySrv.Close()
 		}
-		if err := metricsSrv.Shutdown(shutdownCtx); err != nil {
+
+		// If a wedged client stream exhausted shutdownCtx, grant a bounded
+		// fallback window so metrics shutdown and final OTLP trace flush are
+		// not starved by an already-expired context.
+		metricsShutdownCtx, metricsShutdownCancel := ensureLiveContext(shutdownCtx, fallbackShutdownTimeout)
+		if err := metricsSrv.Shutdown(metricsShutdownCtx); err != nil {
 			errs = append(errs, fmt.Errorf("shutdown metrics server: %w", err))
 			_ = metricsSrv.Close()
 		}
+		metricsShutdownCancel()
 
 		handler.CloseIdleConnections()
 
@@ -321,13 +334,22 @@ func startRouter(ctx context.Context, cfg config.Config, logger *slog.Logger) (*
 		bgWG.Wait()
 		scraper.Close()
 
-		if err := tel.Shutdown(shutdownCtx); err != nil {
+		telShutdownCtx, telShutdownCancel := ensureLiveContext(shutdownCtx, fallbackShutdownTimeout)
+		if err := tel.Shutdown(telShutdownCtx); err != nil {
 			errs = append(errs, fmt.Errorf("shutdown telemetry: %w", err))
 		}
+		telShutdownCancel()
 
 		rt.err = errors.Join(errs...)
 		logger.Info("infergrid-router shutdown complete")
 	}()
 
 	return rt, nil
+}
+
+func ensureLiveContext(ctx context.Context, fallback time.Duration) (context.Context, context.CancelFunc) {
+	if ctx.Err() == nil {
+		return ctx, func() {}
+	}
+	return context.WithTimeout(context.Background(), fallback)
 }

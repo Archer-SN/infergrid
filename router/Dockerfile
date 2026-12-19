@@ -2,6 +2,8 @@
 
 FROM golang:1.24-bookworm AS builder
 
+ARG TARGETARCH
+
 WORKDIR /src
 
 # Download Go module dependencies first to maximize Docker layer cache reuse.
@@ -10,7 +12,7 @@ RUN go mod download
 
 COPY . .
 
-RUN CGO_ENABLED=0 GOOS=linux go build \
+RUN CGO_ENABLED=0 GOOS=linux GOARCH=${TARGETARCH} go build \
     -trimpath \
     -ldflags="-s -w" \
     -o /out/infergrid-router \

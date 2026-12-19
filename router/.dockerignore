@@ -1,0 +1,8 @@
+.git
+.gitignore
+.DS_Store
+*.md
+*_test.go
+*.cov
+coverage.*
+tmp/
