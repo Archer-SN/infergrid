@@ -11,7 +11,7 @@
 **InferGrid** is an end-to-end, production-grade LLMOps and GPU inference infrastructure platform designed to serve open-weight Large Language Models (LLMs) on Kubernetes with measurable tail-latency improvements, full-stack observability, declarative GitOps delivery, and reproducible bare-metal/cloud GPU provisioning.
 
 ### Core Objectives
-1. **Minimize Time-To-First-Token (TTFT) & Maximize Goodput Under Shared-Prefix Workloads:** Route inference traffic using a custom Go control-plane router that combines compressed radix-tree prefix tracking, per-replica LRU KV-cache residency modeling, and live vLLM Prometheus telemetry (`vllm:gpu_cache_usage_perc`, `vllm:num_requests_running`, `vllm:num_requests_waiting`).
+1. **Minimize Time-To-First-Token (TTFT) & Maximize Goodput Under Shared-Prefix Workloads:** Route inference traffic using a custom Go control-plane router that combines fixed-stride block-prefix trie tracking, per-replica dynamic-capacity LRU KV-cache residency modeling, and live vLLM Prometheus telemetry (`vllm:kv_cache_usage_perc` / V0 alias `vllm:gpu_cache_usage_perc`, `vllm:num_requests_running`, `vllm:num_requests_waiting`).
 2. **Prove Systems Claims Quantitatively:** Compare `round-robin`, `least-queue`, and `prefix-kv-aware` policies on the exact same cluster via runtime header switching (`X-InferGrid-Policy`), measuring TTFT (p50/p95/p99), TPOT/ITL, throughput (tok/s), and SLO goodput — both locally at zero cloud cost (faithful vLLM simulator on `kind`) and on real NVIDIA L4 GPUs in GCP.
 3. **Full-Stack Infrastructure & GitOps Discipline:** Provision ephemeral GCP L4 GPU VMs via Terraform, configure Linux/NVIDIA/DCGM/K3s idempotently via Ansible, deploy workloads declaratively with Kustomize + KEDA + ArgoCD, monitor with Prometheus + Grafana + OpenTelemetry/Jaeger, and verify continuously with GitHub Actions CI.
 4. **Decision-Driven Documentation:** Explain the *why* behind every subsystem through Architecture Decision Records (`docs/adr/`), component internals guides (`docs/components/`), and actionable SRE runbooks (`docs/runbooks/`).
@@ -22,7 +22,7 @@
 
 ```mermaid
 flowchart LR
-    Client["Client / Async Benchmark Suite (Python)"] -->|"OpenAI API + SSE\n(X-InferGrid-Policy)"| Router["InferGrid Router (Go)\nRadix/LRU + Live Scorer"]
+    Client["Client / Async Benchmark Suite (Python)"] -->|"OpenAI API + SSE\n(X-InferGrid-Policy)"| Router["InferGrid Router (Go)\nBlock-Prefix Trie/LRU + Live Scorer"]
 
     subgraph K8s["Kubernetes Cluster (local-kind or GCP K3s + L4 GPUs)"]
         K8sAPI["K8s API (EndpointSlices)"] -.->|"SharedInformer Watch"| Router
@@ -50,9 +50,9 @@ flowchart LR
 ### Request Lifecycle
 1. **Ingress:** Client sends `POST /v1/chat/completions` or `POST /v1/completions` (streaming `stream: true` or non-streaming) to the Go router, optionally specifying `X-InferGrid-Policy: round-robin | least-queue | prefix-kv-aware`.
 2. **Prefix Canonicalization & Token-Block Chunking:** Router extracts the request's system/user message prefix from the JSON payload (without mutating the forwarded body bytes), canonicalizes it, and slices it into fixed-size 64-byte chunks (approximating vLLM's 16-token Automatic Prefix Caching block boundary).
-3. **Replica Scoring & Selection:** Router queries its in-memory compressed radix tree to compute `prefix_match_ratio(r)` per healthy, non-circuit-broken replica `r`, combines it with live scraped vLLM metrics (`kv_cache_usage_perc`, `num_requests_running`, `num_requests_waiting`), and selects the highest-scoring replica according to the active policy.
-4. **Zero-Copy SSE Streaming & Telemetry:** Router opens an upstream request, forwards headers/body, starts an OpenTelemetry span (`infergrid.upstream_stream`), flushes SSE chunks immediately (`http.Flusher`) upon arrival, records TTFT on first content token and TPOT on completion, and updates the selected replica's radix-tree + LRU KV-cache residency state.
-5. **Closed-Loop Scaling & Alerting:** Prometheus scrapes router, vLLM, and DCGM metrics; KEDA scales vLLM replicas when `num_requests_waiting` or `gpu_cache_usage_perc` crosses thresholds; Alertmanager fires on KV saturation, preemptions, TTFT SLO breaches, or GPU XID errors.
+3. **Replica Scoring & Selection:** Router queries its in-memory fixed-stride block-prefix trie to compute `prefix_match_ratio(r)` per healthy, non-circuit-broken replica `r`, combines it with live scraped vLLM metrics (`vllm:kv_cache_usage_perc` / V0 `vllm:gpu_cache_usage_perc`, `vllm:num_requests_running`, `vllm:num_requests_waiting`), and selects the highest-scoring replica according to the active policy.
+4. **Unbuffered (Zero-Buffering) SSE Streaming & Telemetry:** Router opens an upstream request, forwards raw headers/body verbatim, starts an OpenTelemetry span (`infergrid.upstream_stream`), flushes SSE chunks immediately (`http.Flusher`) upon arrival while passively observing lines in userspace, records TTFT on first content token and approximate TPOT on completion, and updates the selected replica's block-prefix trie + LRU KV-cache residency state.
+5. **Closed-Loop Scaling & Alerting:** Prometheus scrapes router, vLLM, and DCGM metrics; KEDA (`metricType: Value`, `pollingInterval: 10`) scales vLLM replicas when `max(vllm:num_requests_waiting)` or `avg(vllm:kv_cache_usage_perc or vllm:gpu_cache_usage_perc)` crosses thresholds; Alertmanager fires on KV saturation, preemptions, TTFT SLO breaches, or GPU XID errors.
 
 ---
 
@@ -68,7 +68,7 @@ infergrid/
 │   │   ├── config/             # Typed configuration (YAML + env overrides + validation)
 │   │   ├── discovery/          # Backend Provider interface (K8s EndpointSlice + Static)
 │   │   ├── metrics/            # Per-replica vLLM /metrics scraper & Prometheus text parser
-│   │   ├── prefix/             # Compressed radix tree + per-replica dynamic-capacity LRU
+│   │   ├── prefix/             # Fixed-stride block-prefix trie + per-replica dynamic-capacity LRU
 │   │   ├── scheduler/          # Pluggable routing policies (RR, Least-Queue, Prefix-KV)
 │   │   ├── proxy/              # SSE streaming reverse proxy, circuit breaker, pre-byte retry
 │   │   └── telemetry/          # Prometheus exporter + OpenTelemetry tracer setup
@@ -87,7 +87,7 @@ infergrid/
 │   ├── base/                   # vLLM Deployment/Svc/PDB, Router Deployment/Svc/RBAC, KEDA
 │   └── overlays/
 │       ├── local-kind/         # Simulator pods (3 replicas), local images, fast scrape
-│       └── gpu-prod/           # Real vLLM + GPU limits/tolerations + HF cache PVC + DCGM
+│       └── gpu-prod/           # Real vLLM + GPU limits/tolerations + per-node HF hostPath cache + DCGM
 ├── observability/              # Milestone 2: Prometheus rules, Grafana dashboards, OTel/Jaeger
 │   ├── prometheus/             # Scrape configs, ServiceMonitors, Alertmanager rules
 │   ├── grafana/                # Provisioned dashboard JSONs (Inference/Router + vLLM/GPU)
@@ -143,8 +143,8 @@ Every internal package communicates through minimal, explicit interfaces so inte
   - `StaticProvider`: Parses comma-separated URLs or YAML list; emits one initial snapshot for local dev and deterministic unit tests.
 
 #### `internal/metrics`
-- **Scraped vLLM Metrics** (compatible with vLLM v0.6+ / v0.8+ Prometheus exposition):
-  - `vllm:gpu_cache_usage_perc` (float64 in `[0.0, 1.0]`; also supports legacy `vllm:kv_cache_usage_perc` alias).
+- **Scraped vLLM Metrics** (compatible with vLLM V1 v0.8+ default and V0 v0.6+ Prometheus exposition):
+  - `vllm:kv_cache_usage_perc` (primary vLLM V1 metric, float64 in `[0.0, 1.0]`; falls back to V0 alias `vllm:gpu_cache_usage_perc`).
   - `vllm:num_requests_running` (float64).
   - `vllm:num_requests_waiting` (float64).
   - `vllm:prefix_cache_hits_total` & `vllm:prefix_cache_queries_total` (optional counters for observability correlation).
@@ -153,8 +153,8 @@ Every internal package communicates through minimal, explicit interfaces so inte
 #### `internal/prefix`
 - **Chunking:** Canonicalizes the extracted prompt string (`messages` array for `/v1/chat/completions` or `prompt` field for `/v1/completions`) and hashes sequential 64-byte blocks via standard-library FNV-1a (`hash/fnv.New64a`) into `[]uint64` block keys.
 - **Data Structures:**
-  - **Compressed Radix / Block-Prefix Trie:** Maps prefix block hash sequences to a set of `replicaID`s currently caching that prefix path. Protected by `sync.RWMutex`.
-  - **Per-Replica Dynamic-Capacity LRU (`ReplicaLRU`):** Tracks ordered prefix block sequences per replica up to `MaxBlocksPerReplica` (default `4096`). Whenever the metrics scraper reports live `gpu_cache_usage_perc >= EvictionPressureThreshold` (default `0.85`), the tracker proactively evicts the oldest `(usage - 0.80)` fraction of blocks for that replica from both its LRU and the trie — modeling vLLM's real KV-cache block eviction under memory pressure.
+  - **Fixed-Stride Block-Prefix Trie:** Maps fixed 64-byte chained prefix block hash sequences to a set of `replicaID`s currently caching that prefix path (one 64-byte block key per edge, without path compression). Protected by `sync.RWMutex`.
+  - **Per-Replica Dynamic-Capacity LRU (`ReplicaLRU`):** Tracks ordered prefix block sequences per replica up to `MaxBlocksPerReplica` (default `4096` for local dev; configurable upward such as `16384` in `gpu-prod` to match an L4's ~14–14.5 GB KV capacity). Whenever the metrics scraper reports live `vllm:kv_cache_usage_perc` (or V0 `vllm:gpu_cache_usage_perc`) utilization $u \ge 0.85$ (`EvictionPressureThreshold`), `ApplyKVPressure` idempotently clamps the shadow LRU target size to $\lfloor (1.0 - (u - 0.80)) \cdot \text{MaxBlocksPerReplica} \rfloor$ and evicts oldest entries only while `len(lru) > target` — modeling vLLM's real KV-cache eviction under pressure without geometric drain on repeated scrapes.
 - **Query Output:** `MatchRatios(blocks []uint64, candidates []string) map[string]float64` returning the longest contiguous matched prefix ratio in `[0.0, 1.0]` for each candidate replica in $O(\text{len(blocks)})$.
 - **Lifecycle:** Removing an endpoint via `discovery` immediately purges all of that replica's entries from the trie and frees its LRU.
 
@@ -202,7 +202,7 @@ A lightweight Python (`FastAPI` + `uvicorn` + `prometheus_client`) service expos
   - **Prefill time (TTFT component):** Proportional to *uncached* prompt tokens (`uncached_tokens * prefill_ms_per_token`) + queueing delay when `running >= max_num_seqs`. A 90% prefix hit cuts prefill compute by ~90%, matching real vLLM Automatic Prefix Caching behavior.
   - **Decode time (TPOT/ITL):** Streams SSE chunks (`data: {"id":...,"choices":[{"delta":{"content":"..."}}]}`) at `base_itl_ms * (1 + batch_contention_factor * running)`.
   - **Preemption Simulation:** If KV utilization exceeds `0.95`, evicts oldest cached prefix blocks first; if active blocks still exceed capacity, pauses/re-queues the newest request and increments `vllm:num_preemptions_total`.
-- **Exact vLLM Metrics Exposed (`/metrics`):** `vllm:gpu_cache_usage_perc`, `vllm:num_requests_running`, `vllm:num_requests_waiting`, `vllm:num_preemptions_total`, `vllm:prefix_cache_queries_total`, `vllm:prefix_cache_hits_total`, `vllm:time_to_first_token_seconds`, `vllm:time_per_output_token_seconds`, `vllm:e2e_request_latency_seconds`.
+- **Exact vLLM Metrics Exposed (`/metrics`):** `vllm:kv_cache_usage_perc` (primary vLLM V1 metric, plus optional V0 alias `vllm:gpu_cache_usage_perc`), `vllm:num_requests_running`, `vllm:num_requests_waiting`, `vllm:num_preemptions_total`, `vllm:prefix_cache_queries_total`, `vllm:prefix_cache_hits_total`, `vllm:time_to_first_token_seconds`, `vllm:time_per_output_token_seconds`, `vllm:e2e_request_latency_seconds`.
 - **Chaos Hooks (disabled in `gpu-prod`):** Optional admin flag/env to simulate slow prefill, OOM/500 errors, or high KV pressure for deterministic circuit-breaker and KEDA autoscaling tests.
 
 ---
@@ -229,10 +229,10 @@ Python package (`httpx`, `asyncio`, `pydantic`, `matplotlib`, `rich`) providing 
 - **Kustomize Base (`k8s/base/`):**
   - `vllm` Deployment (pinned image tags, readiness/startup/liveness probes, graceful `terminationGracePeriodSeconds: 60`), headless Service (`clusterIP: None` so EndpointSlices expose every pod IP cleanly), `PodDisruptionBudget` (`minAvailable: 1`).
   - `infergrid-router` Deployment (non-root distroless container, read-only rootfs, minimal `Role`/`RoleBinding` granting `get/list/watch` on `discovery.k8s.io/endpointslices` ONLY in namespace `infergrid`), Service, and ConfigMap.
-  - `keda-scaledobject.yaml`: Scales `vllm` Deployment (`minReplicaCount: 2`, `maxReplicaCount: 6` locally / configurable in `gpu-prod`) using Prometheus triggers on `max(vllm:num_requests_waiting)` (threshold `4`) and `avg(vllm:gpu_cache_usage_perc)` (threshold `0.80`), with `stabilizationWindowSeconds: 180` on scale-down.
+  - `keda-scaledobject.yaml`: Scales `vllm` Deployment (`minReplicaCount: 2`, `maxReplicaCount: 6` locally / configurable in `gpu-prod`, `pollingInterval: 10`) using Prometheus triggers with `metricType: Value` on `max(vllm:num_requests_waiting)` (threshold `"4"`, engaging at `>= 5` under HPA's 10% tolerance) and `avg(vllm:kv_cache_usage_perc or vllm:gpu_cache_usage_perc)` (threshold `"0.72"`, engaging at `> 0.792`, i.e., ~`0.80` effective under HPA's 10% tolerance), with `stabilizationWindowSeconds: 180` on scale-down.
 - **Overlays:**
   - `k8s/overlays/local-kind/`: Patches `vllm` container to `infergrid-simulator:local`, CPU/memory requests suitable for a developer machine, 3 initial replicas, `minReplicaCount: 2`.
-  - `k8s/overlays/gpu-prod/`: Real `vllm/vllm-openai` serving `Qwen/Qwen2.5-7B-Instruct-AWQ` by default (4-bit AWQ uses ~5.5 GB VRAM on a 24 GB NVIDIA L4, leaving ~16 GB for KV-cache blocks to exercise prefix caching and high concurrency; overrideable via Kustomize env patch), flags `--enable-prefix-caching --enable-chunked-prefill --gpu-memory-utilization 0.90`, `nvidia.com/gpu: 1`, `nvidia.com/gpu=present:NoSchedule` toleration, HuggingFace cache PVC, and 5-minute `startupProbe` budget for weight loading.
+  - `k8s/overlays/gpu-prod/`: Real `vllm/vllm-openai` serving `Qwen/Qwen2.5-7B-Instruct-AWQ` by default (on a 24 GB GDDR6 300 GB/s NVIDIA L4, `--gpu-memory-utilization 0.90` caps allocation at ~21.6 GB; minus ~5.5 GB AWQ weights and ~1.5–2.0 GB CUDA/PyTorch activation overhead leaves ~14–14.5 GB for KV-cache blocks; overrideable via Kustomize env patch), flags `--enable-prefix-caching --enable-chunked-prefill --gpu-memory-utilization 0.90`, `nvidia.com/gpu: 1`, `nvidia.com/gpu=present:NoSchedule` toleration, per-node `hostPath` HuggingFace cache (`/var/lib/infergrid/hf-cache`, created by Ansible to avoid multi-node K3s `local-path` RWO PVC deadlocks), and 5-minute `startupProbe` budget for weight loading.
 - **Observability (`observability/`):**
   - **Prometheus + Alertmanager:** Scrapes `vllm`, `infergrid-router`, `dcgm-exporter`, and K8s metrics. Five concrete alert rules (`VllmKVCacheSaturation`, `VllmTTFTBreach`, `VllmPreemptionsActive`, `RouterAllBackendsUnhealthy`, `GpuXidErrorDetected`) with `runbook_url` annotations linking directly to `docs/runbooks/`.
   - **Grafana Provisioned Dashboards:**
@@ -251,7 +251,7 @@ Python package (`httpx`, `asyncio`, `pydantic`, `matplotlib`, `rich`) providing 
   - Outputs `ansible/inventory/gcp.ini` via `local_file` template and prints SSH + kubeconfig helper commands.
   - Designed for clean teardown (`terraform destroy`) right after capturing real GPU benchmarks so GCP credits are strictly conserved.
 - **Ansible (`ansible/`):**
-  - `roles/base_linux`: Sets sysctl tuning (`net.core.somaxconn=4096`, `net.ipv4.tcp_max_syn_backlog=4096`, `vm.swappiness=1`), disables swap, raises `nofile` limits, configures NTP.
+  - `roles/base_linux`: Sets sysctl tuning (`net.core.somaxconn=4096`, `net.ipv4.tcp_max_syn_backlog=4096`, `vm.swappiness=1`), disables swap, raises `nofile` limits, configures NTP, and creates `/var/lib/infergrid/hf-cache`.
   - `roles/nvidia_gpu`: Installs headless NVIDIA driver, configures NVIDIA container toolkit repository & package, sets `nvidia` runtime in containerd, enables `nvidia-persistenced`, asserts `nvidia-smi` exits `0`.
   - `roles/dcgm_exporter`: Deploys NVIDIA DCGM Exporter with standard GPU telemetry metrics CSV and verifies `:9400/metrics` scrape.
   - `roles/k3s_cluster`: Installs K3s server on control plane, joins GPU workers with node label `accelerator=nvidia-l4` and taint `nvidia.com/gpu=present:NoSchedule`, installs NVIDIA Kubernetes Device Plugin DaemonSet, and fetches kubeconfig locally.
