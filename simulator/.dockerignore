@@ -5,4 +5,3 @@ __pycache__/
 .ruff_cache/
 *.egg-info/
 tests/
-uv.lock

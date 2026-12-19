@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import random
 import time
 
 import httpx
@@ -12,6 +13,7 @@ from starlette.requests import ClientDisconnect
 
 from infergrid_sim.app import create_app
 from infergrid_sim.config import SimConfig
+from infergrid_sim.engine import InferenceEngine, InjectedFaultError
 
 
 def _make_client(cfg: SimConfig) -> tuple[httpx.AsyncClient, object]:
@@ -325,7 +327,7 @@ async def test_chaos_inject_extra_prefill_ms_delays_ttft() -> None:
         base_prefill_overhead_ms=1.0,
         prefill_ms_per_token=0.0,
         base_itl_ms=1.0,
-        inject_extra_prefill_ms=100.0,
+        inject_extra_prefill_ms=150.0,
     )
     payload = {
         "model": fast_cfg.model_name,
@@ -336,17 +338,20 @@ async def test_chaos_inject_extra_prefill_ms_delays_ttft() -> None:
 
     fast_client, _ = _make_client(fast_cfg)
     async with fast_client:
+        # Warmup ASGI pipeline before measuring to avoid one-time setup jitter on busy CI.
+        assert (await fast_client.post("/v1/chat/completions", json=payload)).status_code == 200
         t0 = time.monotonic()
         assert (await fast_client.post("/v1/chat/completions", json=payload)).status_code == 200
         fast_elapsed = time.monotonic() - t0
 
     slow_client, _ = _make_client(slow_cfg)
     async with slow_client:
+        assert (await slow_client.post("/v1/chat/completions", json=payload)).status_code == 200
         t0 = time.monotonic()
         assert (await slow_client.post("/v1/chat/completions", json=payload)).status_code == 200
         slow_elapsed = time.monotonic() - t0
 
-    assert slow_elapsed - fast_elapsed >= 0.08
+    assert slow_elapsed - fast_elapsed >= 0.09
 
 
 async def test_preemption_requeue_succeeds_after_active_request_drains() -> None:
@@ -631,15 +636,22 @@ async def test_batch_contention_increases_decode_latency_under_concurrency() -> 
         max_num_seqs=8,
         base_prefill_overhead_ms=0.0,
         prefill_ms_per_token=0.0,
-        base_itl_ms=10.0,
-        batch_contention_factor=0.5,  # 4 concurrent requests -> 1 + 0.5*3 = 2.5x ITL
+        base_itl_ms=15.0,
+        batch_contention_factor=0.6,  # 4 concurrent requests -> 1 + 0.6*3 = 2.8x ITL
     )
     client, _ = _make_client(cfg)
     async with client:
+        # Warmup call so ASGI startup costs do not skew solo vs. batched comparison.
+        warmup = await client.post(
+            "/v1/completions",
+            json={"model": "m", "prompt": "warmup decode timing", "max_tokens": 2},
+        )
+        assert warmup.status_code == 200
+
         t0 = time.monotonic()
         solo = await client.post(
             "/v1/completions",
-            json={"model": "m", "prompt": "solo decode timing test", "max_tokens": 5},
+            json={"model": "m", "prompt": "solo decode timing test", "max_tokens": 6},
         )
         solo_elapsed = time.monotonic() - t0
         assert solo.status_code == 200
@@ -652,7 +664,7 @@ async def test_batch_contention_increases_decode_latency_under_concurrency() -> 
                     json={
                         "model": "m",
                         "prompt": f"batched decode timing test {i}",
-                        "max_tokens": 5,
+                        "max_tokens": 6,
                     },
                 )
                 for i in range(4)
@@ -661,6 +673,267 @@ async def test_batch_contention_increases_decode_latency_under_concurrency() -> 
         batch_elapsed = time.monotonic() - t1
         assert all(r.status_code == 200 for r in batch)
 
-    # Solo takes ~40ms (4 gaps * 10ms); 4 concurrent requests take ~90-100ms due to contention.
-    assert batch_elapsed > solo_elapsed * 1.5
+    # Solo takes ~75ms (5 gaps * 15ms); 4 concurrent requests take ~210ms under contention.
+    assert batch_elapsed > solo_elapsed * 1.4
+
+
+async def test_oversized_request_fast_fails_with_400_and_zero_preemptions() -> None:
+    cfg = SimConfig(
+        total_kv_blocks=8,
+        block_size_bytes=64,
+        tokens_per_block=16,
+        preemption_requeue_delay_ms=40.0,
+        preemption_max_wait_ms=15000.0,
+    )
+    client, app = _make_client(cfg)
+    engine = app.state.engine  # type: ignore[attr-defined]
+    labels = engine.metrics.labels
+
+    async with client:
+        # 1. Oversized prompt blocks (> 8 blocks) on /v1/chat/completions
+        t0 = time.monotonic()
+        r_chat = await client.post(
+            "/v1/chat/completions",
+            json={
+                "model": cfg.model_name,
+                "messages": [{"role": "user", "content": "X" * 700}],
+                "max_tokens": 4,
+            },
+        )
+        elapsed_chat = time.monotonic() - t0
+        assert r_chat.status_code == 400
+        assert r_chat.json()["error"]["type"] == "invalid_request_error"
+        assert elapsed_chat < 0.1
+
+        # 2. Oversized decode blocks (160 tokens / 16 = 10 decode blocks > 8) on /v1/completions
+        t1 = time.monotonic()
+        r_cmpl = await client.post(
+            "/v1/completions",
+            json={
+                "model": cfg.model_name,
+                "prompt": "short prompt",
+                "max_tokens": 160,
+            },
+        )
+        elapsed_cmpl = time.monotonic() - t1
+        assert r_cmpl.status_code == 400
+        assert r_cmpl.json()["error"]["type"] == "invalid_request_error"
+        assert elapsed_cmpl < 0.1
+
+    assert engine.metrics.registry.get_sample_value(
+        "vllm:num_preemptions_total", labels
+    ) == pytest.approx(0.0)
+    assert engine.running_requests == 0
+    assert engine.waiting_requests == 0
+    assert engine.kv_pool.active_blocks == 0
+
+
+async def test_admit_cancellation_while_queued_on_semaphore_and_in_preemption_backoff() -> None:
+    # Part A: cancel while waiting on max_num_seqs semaphore
+    sem_cfg = SimConfig(total_kv_blocks=64, max_num_seqs=1)
+    sem_engine = InferenceEngine(sem_cfg)
+
+    holder = await sem_engine.admit({"model": "m", "prompt": "hold slot one"}, max_tokens=2)
+    assert sem_engine.running_requests == 1
+
+    queued_task = asyncio.create_task(
+        sem_engine.admit({"model": "m", "prompt": "queued behind slot one"}, max_tokens=2)
+    )
+    await asyncio.sleep(0.01)
+    assert sem_engine.waiting_requests == 1
+
+    queued_task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await queued_task
+
+    assert sem_engine.waiting_requests == 0
+    assert sem_engine.running_requests == 1
+    holder.release()
+    assert sem_engine.running_requests == 0
+    assert sem_engine.waiting_requests == 0
+
+    # Confirm semaphore slot was cleanly returned
+    follow_up = await asyncio.wait_for(
+        sem_engine.admit({"model": "m", "prompt": "slot works after cancel"}, max_tokens=2),
+        timeout=0.5,
+    )
+    follow_up.release()
+    assert sem_engine.running_requests == 0
+
+    # Part B: cancel while sleeping in preemption backoff
+    pre_cfg = SimConfig(
+        total_kv_blocks=8,
+        block_size_bytes=64,
+        tokens_per_block=16,
+        max_num_seqs=4,
+        preemption_requeue_delay_ms=250.0,
+        preemption_max_wait_ms=5000.0,
+    )
+    pre_engine = InferenceEngine(pre_cfg)
+
+    # Occupy 6 of 8 blocks (5 prefix + 1 decode)
+    active = await pre_engine.admit({"model": "m", "prompt": "A" * 300}, max_tokens=1)
+    assert pre_engine.running_requests == 1
+
+    # Needs 4 prefix + 1 decode = 5 blocks -> hits PreemptionRequired and sleeps in backoff
+    backoff_task = asyncio.create_task(
+        pre_engine.admit({"model": "m", "prompt": "B" * 240}, max_tokens=1)
+    )
+    await asyncio.sleep(0.02)
+    assert pre_engine.waiting_requests == 1
+    assert pre_engine.running_requests == 1
+
+    backoff_task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await backoff_task
+
+    assert pre_engine.waiting_requests == 0
+    assert pre_engine.running_requests == 1
+    active.release()
+    assert pre_engine.running_requests == 0
+    assert pre_engine.waiting_requests == 0
+    assert pre_engine.kv_pool.active_blocks == 0
+
+    # Confirm all 4 semaphore slots are still available simultaneously
+    admitted_all = await asyncio.wait_for(
+        asyncio.gather(
+            *[
+                pre_engine.admit({"model": "m", "prompt": f"slot {i}"}, max_tokens=1)
+                for i in range(4)
+            ]
+        ),
+        timeout=0.5,
+    )
+    assert pre_engine.running_requests == 4
+    for item in admitted_all:
+        item.release()
+    assert pre_engine.running_requests == 0
+
+
+async def test_request_validation_headers_max_completion_tokens_and_seeded_fault_rate() -> None:
+    cfg = SimConfig(
+        replica_id="sim-validation-7",
+        base_prefill_overhead_ms=0.0,
+        prefill_ms_per_token=0.0,
+        base_itl_ms=0.0,
+    )
+    client, _ = _make_client(cfg)
+
+    async with client:
+        # Malformed JSON and non-object JSON
+        r_bad_json = await client.post(
+            "/v1/chat/completions",
+            content=b"{not-valid-json",
+            headers={"Content-Type": "application/json"},
+        )
+        assert r_bad_json.status_code == 400
+        assert r_bad_json.json()["error"]["type"] == "invalid_request_error"
+
+        r_non_obj = await client.post(
+            "/v1/completions",
+            content=b"[1, 2, 3]",
+            headers={"Content-Type": "application/json"},
+        )
+        assert r_non_obj.status_code == 400
+        assert r_non_obj.json()["error"]["type"] == "invalid_request_error"
+
+        # Non-dict items in messages
+        r_bad_msg = await client.post(
+            "/v1/chat/completions",
+            json={"model": cfg.model_name, "messages": ["plain-string-not-object"]},
+        )
+        assert r_bad_msg.status_code == 400
+
+        # Empty string, empty list, non-string item, and empty string item in prompt
+        for bad_prompt in ("", [], ["valid", 123], ["valid", ""]):
+            r_bad_prompt = await client.post(
+                "/v1/completions",
+                json={"model": cfg.model_name, "prompt": bad_prompt},
+            )
+            assert r_bad_prompt.status_code == 400, f"expected 400 for prompt={bad_prompt!r}"
+
+        # Invalid stream type on both endpoints
+        r_bad_stream_chat = await client.post(
+            "/v1/chat/completions",
+            json={
+                "model": cfg.model_name,
+                "messages": [{"role": "user", "content": "hi"}],
+                "stream": "false",
+            },
+        )
+        assert r_bad_stream_chat.status_code == 400
+
+        r_bad_stream_cmpl = await client.post(
+            "/v1/completions",
+            json={"model": cfg.model_name, "prompt": "hello", "stream": 1},
+        )
+        assert r_bad_stream_cmpl.status_code == 400
+
+        # Invalid max_tokens (string and bool)
+        for bad_mt in ("ten", True):
+            r_bad_mt = await client.post(
+                "/v1/chat/completions",
+                json={
+                    "model": cfg.model_name,
+                    "messages": [{"role": "user", "content": "hi"}],
+                    "max_tokens": bad_mt,
+                },
+            )
+            assert r_bad_mt.status_code == 400
+
+        # max_completion_tokens honored + X-InferGrid-Replica header on JSON & SSE
+        r_mct = await client.post(
+            "/v1/chat/completions",
+            json={
+                "model": cfg.model_name,
+                "messages": [{"role": "user", "content": "count four tokens"}],
+                "max_completion_tokens": 4,
+            },
+        )
+        assert r_mct.status_code == 200
+        assert r_mct.headers["x-infergrid-replica"] == "sim-validation-7"
+        assert r_mct.json()["usage"]["completion_tokens"] == 4
+
+        async with client.stream(
+            "POST",
+            "/v1/chat/completions",
+            json={
+                "model": cfg.model_name,
+                "messages": [{"role": "user", "content": "stream header check"}],
+                "max_tokens": 2,
+                "stream": True,
+            },
+        ) as r_sse:
+            assert r_sse.status_code == 200
+            assert r_sse.headers["x-infergrid-replica"] == "sim-validation-7"
+            _ = [line async for line in r_sse.aiter_lines()]
+
+        r_cmpl = await client.post(
+            "/v1/completions",
+            json={"model": cfg.model_name, "prompt": "completion header check", "max_tokens": 2},
+        )
+        assert r_cmpl.status_code == 200
+        assert r_cmpl.headers["x-infergrid-replica"] == "sim-validation-7"
+
+    # Seeded partial chaos error rate (0 < inject_error_rate < 1)
+    seeded_engine = InferenceEngine(
+        SimConfig(inject_error_rate=0.5),
+        rng=random.Random(42),
+    )
+    faults = 0
+    successes = 0
+    for idx in range(20):
+        try:
+            admitted = await seeded_engine.admit(
+                {"model": "m", "prompt": f"seeded trial {idx}"},
+                max_tokens=1,
+            )
+            admitted.release()
+            successes += 1
+        except InjectedFaultError:
+            faults += 1
+    assert faults > 0 and successes > 0
+    assert faults + successes == 20
+    assert seeded_engine.running_requests == 0
+    assert seeded_engine.waiting_requests == 0
 

@@ -94,6 +94,7 @@ def test_sim_config_from_env() -> None:
         {"prefill_ms_per_token": math.nan},
         {"base_itl_ms": math.inf},
         {"batch_contention_factor": -0.1},
+        {"preemption_requeue_delay_ms": 0.0},
         {"preemption_requeue_delay_ms": -5.0},
         {"inject_error_rate": -0.01},
         {"inject_error_rate": 1.01},

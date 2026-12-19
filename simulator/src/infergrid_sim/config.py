@@ -114,13 +114,21 @@ class SimConfig:
             "prefill_ms_per_token": self.prefill_ms_per_token,
             "base_itl_ms": self.base_itl_ms,
             "batch_contention_factor": self.batch_contention_factor,
-            "preemption_requeue_delay_ms": self.preemption_requeue_delay_ms,
             "preemption_max_wait_ms": self.preemption_max_wait_ms,
             "inject_extra_prefill_ms": self.inject_extra_prefill_ms,
         }
         for name, value in non_negative_floats.items():
             if not math.isfinite(value) or value < 0.0:
                 raise ValueError(f"{name} must be finite and >= 0, got {value}")
+
+        if (
+            not math.isfinite(self.preemption_requeue_delay_ms)
+            or self.preemption_requeue_delay_ms <= 0.0
+        ):
+            raise ValueError(
+                "preemption_requeue_delay_ms must be finite and > 0, "
+                f"got {self.preemption_requeue_delay_ms}"
+            )
 
         if not math.isfinite(self.inject_error_rate) or not (0.0 <= self.inject_error_rate <= 1.0):
             raise ValueError(

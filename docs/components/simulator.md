@@ -168,10 +168,11 @@ $$\text{itl\_ms} = \text{base\_itl\_ms} \cdot \left(1 + \text{batch\_contention\
 
 ### Queueing & Preemption Behavior
 
-1. **Continuous-batch slot cap:** Requests wait on `asyncio.Semaphore(max_num_seqs)` while incrementing `vllm:num_requests_waiting`. Upon admission, `waiting` decrements and `vllm:num_requests_running` increments.
-2. **Preemption retry loop:** If `kv_pool.allocate_active(...)` raises `PreemptionRequired`:
+1. **Oversized context fast-fail:** Before queuing or preemption, if a single request requires more unique prefix + decode KV blocks than `total_kv_blocks`, admission immediately raises `ContextLengthExceededError` and returns HTTP `400 Bad Request` (`invalid_request_error`) with zero preemptions (matching real vLLM context-limit validation).
+2. **Continuous-batch slot cap:** Requests wait on `asyncio.Semaphore(max_num_seqs)` while incrementing `vllm:num_requests_waiting`. Upon admission, `waiting` decrements and `vllm:num_requests_running` increments.
+3. **Preemption retry loop:** If `kv_pool.allocate_active(...)` raises `PreemptionRequired`:
    - `vllm:num_preemptions_total` increments by `1`.
-   - The request releases its semaphore slot, decrements `running`, increments `waiting`, and sleeps `preemption_requeue_delay_ms` (default `40 ms`) so in-flight requests can finish and free active KV blocks.
+   - The request releases its semaphore slot, decrements `running`, increments `waiting`, and sleeps `preemption_requeue_delay_ms` (default `40 ms`, strictly `> 0`) so in-flight requests can finish and free active KV blocks.
    - If the request still cannot allocate before `preemption_max_wait_ms` (default `15000 ms`) elapses, admission fails cleanly with HTTP `503 Service Unavailable` (`{"error": {"type": "service_unavailable", ...}}`).
 
 ---
@@ -226,7 +227,7 @@ All parameters are validated in `SimConfig.__post_init__` so invalid settings fa
 | `SIM_PREFILL_MS_PER_TOKEN` | `float` | `0.35` | finite, `>= 0` | Prefill compute cost per *uncached* prompt token |
 | `SIM_BASE_ITL_MS` | `float` | `15.0` | finite, `>= 0` | Uncontended inter-token decode latency per generated token |
 | `SIM_BATCH_CONTENTION_FACTOR` | `float` | `0.06` | finite, `>= 0` | Linear decode slowdown per additional concurrent running request |
-| `SIM_PREEMPTION_REQUEUE_DELAY_MS` | `float` | `40.0` | finite, `>= 0` | Backoff delay before retrying KV allocation after `PreemptionRequired` |
+| `SIM_PREEMPTION_REQUEUE_DELAY_MS` | `float` | `40.0` | finite, `> 0` | Backoff delay before retrying KV allocation after `PreemptionRequired` |
 | `SIM_PREEMPTION_MAX_WAIT_MS` | `float` | `15000.0` | finite, `>= 0` | Max total time spent retrying KV allocation before returning HTTP `503` |
 | `SIM_DEFAULT_MAX_TOKENS` | `int` | `32` | `1 <= v <= max_output_tokens` | Output token count used when caller omits `max_tokens` |
 | `SIM_MAX_OUTPUT_TOKENS` | `int` | `512` | `>= default_max_tokens` | Hard upper clamp on `max_tokens` per request |

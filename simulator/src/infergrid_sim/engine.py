@@ -48,6 +48,10 @@ class EngineOverloadedError(Exception):
     """Raised when KV-cache preemption retries exceed ``preemption_max_wait_ms``."""
 
 
+class ContextLengthExceededError(Exception):
+    """Raised when a request's required prefix + decode blocks exceed ``total_kv_blocks``."""
+
+
 @dataclass(slots=True)
 class CompletionResult:
     """Aggregated result of a completed non-streaming inference request."""
@@ -201,6 +205,13 @@ class InferenceEngine:
         bytes_per_token = self.config.block_size_bytes / self.config.tokens_per_block
         prompt_tokens = max(1, math.ceil(len(canonical) / bytes_per_token)) if canonical else 1
         decode_blocks = max(1, math.ceil(output_tokens / self.config.tokens_per_block))
+
+        required_blocks = len(set(prompt_blocks)) + decode_blocks
+        if required_blocks > self.config.total_kv_blocks:
+            raise ContextLengthExceededError(
+                f"Request requires {required_blocks} KV blocks, exceeding pool capacity "
+                f"({self.config.total_kv_blocks} blocks)"
+            )
 
         deadline = request_start + (self.config.preemption_max_wait_ms / 1000.0)
         handle: AllocationHandle | None = None

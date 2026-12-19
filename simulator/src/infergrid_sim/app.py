@@ -16,6 +16,7 @@ from starlette.types import Receive, Scope, Send
 from infergrid_sim.config import SimConfig
 from infergrid_sim.engine import (
     AdmittedRequest,
+    ContextLengthExceededError,
     EngineOverloadedError,
     InferenceEngine,
     InjectedFaultError,
@@ -29,6 +30,28 @@ def _openai_error(status_code: int, err_type: str, message: str) -> JSONResponse
         status_code=status_code,
         content={"error": {"message": message, "type": err_type}},
     )
+
+
+def _validate_messages(messages: Any) -> str | None:
+    if not isinstance(messages, list) or len(messages) == 0:
+        return "'messages' must be a non-empty list of message objects"
+    if not all(isinstance(msg, dict) for msg in messages):
+        return "'messages' must be a non-empty list of message objects"
+    return None
+
+
+def _validate_prompt(prompt: Any) -> str | None:
+    if isinstance(prompt, str):
+        if prompt == "":
+            return "'prompt' must not be empty"
+        return None
+    if isinstance(prompt, list):
+        if len(prompt) == 0:
+            return "'prompt' list must not be empty"
+        if not all(isinstance(item, str) and item != "" for item in prompt):
+            return "'prompt' list items must be non-empty strings"
+        return None
+    return "'prompt' must be a string or non-empty list of non-empty strings"
 
 
 def _parse_stream(payload: dict[str, Any]) -> tuple[bool, str | None]:
@@ -113,11 +136,9 @@ def create_app(cfg: SimConfig | None = None) -> FastAPI:
         if err_resp is not None or payload is None:
             return err_resp  # type: ignore[return-value]
 
-        messages = payload.get("messages")
-        if not isinstance(messages, list) or len(messages) == 0:
-            return _openai_error(
-                400, "invalid_request_error", "'messages' must be a non-empty list"
-            )
+        msg_err = _validate_messages(payload.get("messages"))
+        if msg_err is not None:
+            return _openai_error(400, "invalid_request_error", msg_err)
 
         max_tokens, mt_err = _parse_max_tokens(payload)
         if mt_err is not None:
@@ -135,6 +156,8 @@ def create_app(cfg: SimConfig | None = None) -> FastAPI:
 
         try:
             admitted = await engine.admit(payload, max_tokens=max_tokens)
+        except ContextLengthExceededError as exc:
+            return _openai_error(400, "invalid_request_error", str(exc))
         except InjectedFaultError as exc:
             return _openai_error(500, "server_error", str(exc))
         except EngineOverloadedError as exc:
@@ -186,11 +209,9 @@ def create_app(cfg: SimConfig | None = None) -> FastAPI:
         if err_resp is not None or payload is None:
             return err_resp  # type: ignore[return-value]
 
-        prompt = payload.get("prompt")
-        if prompt is None or not isinstance(prompt, (str, list)):
-            return _openai_error(
-                400, "invalid_request_error", "'prompt' must be a string or list of strings"
-            )
+        prompt_err = _validate_prompt(payload.get("prompt"))
+        if prompt_err is not None:
+            return _openai_error(400, "invalid_request_error", prompt_err)
 
         max_tokens, mt_err = _parse_max_tokens(payload)
         if mt_err is not None:
@@ -208,6 +229,8 @@ def create_app(cfg: SimConfig | None = None) -> FastAPI:
 
         try:
             admitted = await engine.admit(payload, max_tokens=max_tokens)
+        except ContextLengthExceededError as exc:
+            return _openai_error(400, "invalid_request_error", str(exc))
         except InjectedFaultError as exc:
             return _openai_error(500, "server_error", str(exc))
         except EngineOverloadedError as exc:
