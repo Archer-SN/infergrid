@@ -81,6 +81,8 @@ def test_sim_config_from_env() -> None:
 @pytest.mark.parametrize(
     "kwargs",
     [
+        {"host": ""},
+        {"host": "   "},
         {"port": 0},
         {"port": 70000},
         {"total_kv_blocks": 0},

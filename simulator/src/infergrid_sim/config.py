@@ -84,6 +84,8 @@ class SimConfig:
             raise ValueError("model_name must not be empty")
         if not self.replica_id.strip():
             raise ValueError("replica_id must not be empty")
+        if not self.host.strip():
+            raise ValueError("host must be non-empty")
         if not (1 <= self.port <= 65535):
             raise ValueError(f"port must be in [1, 65535], got {self.port}")
         if self.total_kv_blocks < 1:

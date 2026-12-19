@@ -215,7 +215,7 @@ All parameters are validated in `SimConfig.__post_init__` so invalid settings fa
 | :--- | :--- | :--- | :--- | :--- |
 | `SIM_MODEL_NAME` | `str` | `Qwen/Qwen2.5-7B-Instruct-AWQ` | non-empty | Model ID returned by `/v1/models`, completions, and Prometheus `model_name` label |
 | `SIM_REPLICA_ID` | `str` | host hostname (or `sim-0`) | non-empty | Replica identifier emitted in `/health` and `X-InferGrid-Replica` |
-| `SIM_HOST` | `str` | `0.0.0.0` | valid host | Bind interface for `uvicorn` |
+| `SIM_HOST` | `str` | `0.0.0.0` | non-empty | Bind interface for `uvicorn` |
 | `SIM_PORT` | `int` | `8000` | `[1, 65535]` | Listen port matching vLLM default |
 | `SIM_TOTAL_KV_BLOCKS` | `int` | `256` | `>= 1` | Total physical KV blocks in `KVCachePool` |
 | `SIM_BLOCK_SIZE_BYTES` | `int` | `64` | `>= 8` | Prefix chunk stride in bytes (must match router `prefix.block_size_bytes`) |
@@ -290,7 +290,7 @@ curl -s http://127.0.0.1:8000/metrics | grep '^vllm:'
 ### Build Container Image
 
 ```bash
-docker build -t infergrid-sim:local simulator/
+docker build -t infergrid-simulator:local simulator/
 # or with Podman:
-podman build -t infergrid-sim:local simulator/
+podman build -t infergrid-simulator:local simulator/
 ```
