@@ -267,37 +267,87 @@ func TestEndpointSliceProviderFiltersReadyAndReactsToUpdatesAndDeletes(t *testin
 		t.Fatal("timed out waiting for EndpointSlice watch to register")
 	}
 
-	// Mark vllm-1 ready and verify live Update event adds it.
+	// Live Create (watch.Added -> AddFunc): add a second EndpointSlice for the
+	// same service and verify multi-slice union on both Subscribe() and Endpoints().
+	secondSlice := &discoveryv1.EndpointSlice{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "vllm-headless-def",
+			Namespace: "infergrid",
+			Labels: map[string]string{
+				discoveryv1.LabelServiceName: "vllm-headless",
+			},
+		},
+		AddressType: discoveryv1.AddressTypeIPv4,
+		Ports:       []discoveryv1.EndpointPort{{Port: &port}},
+		Endpoints: []discoveryv1.Endpoint{
+			{
+				Addresses:  []string{"10.244.0.20"},
+				Conditions: discoveryv1.EndpointConditions{Ready: boolPtr(true)},
+				TargetRef:  &corev1.ObjectReference{Name: "vllm-2"},
+			},
+			{
+				Addresses:  []string{"10.244.0.21"},
+				Conditions: discoveryv1.EndpointConditions{Ready: nil},
+				TargetRef:  &corev1.ObjectReference{Name: "vllm-2-nil-ready"},
+			},
+		},
+	}
+	if _, err := client.DiscoveryV1().EndpointSlices("infergrid").Create(ctx, secondSlice, metav1.CreateOptions{}); err != nil {
+		t.Fatalf("create second EndpointSlice: %v", err)
+	}
+	eps = waitForCondition("multi-slice union after live Create", func(eps []Endpoint) bool {
+		return len(eps) == 2 && eps[0].ID == "vllm-0" && eps[1].ID == "vllm-2"
+	})
+	if eps[1].Address != "http://10.244.0.20:8000" {
+		t.Fatalf("unexpected endpoint from second slice: %+v", eps[1])
+	}
+	cached := provider.Endpoints()
+	if len(cached) != 2 || cached[0].ID != "vllm-0" || cached[1].ID != "vllm-2" {
+		t.Fatalf("provider.Endpoints() did not reflect multi-slice union: %+v", cached)
+	}
+
+	// Mark vllm-1 ready and verify live Update event merges into the 3-endpoint union.
 	updated := initialSlice.DeepCopy()
 	updated.Endpoints[1].Conditions.Ready = boolPtr(true)
 	if _, err := client.DiscoveryV1().EndpointSlices("infergrid").Update(ctx, updated, metav1.UpdateOptions{}); err != nil {
 		t.Fatalf("update EndpointSlice (mark vllm-1 ready): %v", err)
 	}
-	eps = waitForCondition("2 ready endpoints after update", func(eps []Endpoint) bool {
-		return len(eps) == 2
+	eps = waitForCondition("3 ready endpoints across both slices after update", func(eps []Endpoint) bool {
+		return len(eps) == 3
 	})
-	if eps[0].ID != "vllm-0" || eps[1].ID != "vllm-1" {
-		t.Fatalf("unexpected updated endpoints: %+v", eps)
+	if eps[0].ID != "vllm-0" || eps[1].ID != "vllm-1" || eps[2].ID != "vllm-2" {
+		t.Fatalf("unexpected updated multi-slice endpoints: %+v", eps)
 	}
 
-	// Mark vllm-0 terminating and verify live Update removes it immediately.
+	// Mark vllm-0 terminating and verify live Update removes it while preserving vllm-1 and vllm-2.
 	draining := updated.DeepCopy()
 	draining.Endpoints[0].Conditions.Terminating = boolPtr(true)
 	if _, err := client.DiscoveryV1().EndpointSlices("infergrid").Update(ctx, draining, metav1.UpdateOptions{}); err != nil {
 		t.Fatalf("update EndpointSlice (mark vllm-0 terminating): %v", err)
 	}
 	eps = waitForCondition("vllm-0 excluded when terminating", func(eps []Endpoint) bool {
-		return len(eps) == 1 && eps[0].ID == "vllm-1"
+		return len(eps) == 2 && eps[0].ID == "vllm-1" && eps[1].ID == "vllm-2"
 	})
-	if eps[0].Address != "http://10.244.0.11:8000" {
-		t.Fatalf("unexpected remaining endpoint: %+v", eps[0])
+	if eps[0].Address != "http://10.244.0.11:8000" || eps[1].Address != "http://10.244.0.20:8000" {
+		t.Fatalf("unexpected remaining endpoints: %+v", eps)
 	}
 
-	// Delete the EndpointSlice and verify live Delete empties the endpoint list.
+	// Delete the first EndpointSlice and verify the second slice's endpoint survives.
 	if err := client.DiscoveryV1().EndpointSlices("infergrid").Delete(ctx, initialSlice.Name, metav1.DeleteOptions{}); err != nil {
-		t.Fatalf("delete EndpointSlice: %v", err)
+		t.Fatalf("delete initial EndpointSlice: %v", err)
 	}
-	eps = waitForCondition("0 endpoints after delete", func(eps []Endpoint) bool {
+	eps = waitForCondition("only second slice endpoint remains after first delete", func(eps []Endpoint) bool {
+		return len(eps) == 1 && eps[0].ID == "vllm-2"
+	})
+	if eps[0].Address != "http://10.244.0.20:8000" {
+		t.Fatalf("unexpected surviving endpoint after first delete: %+v", eps[0])
+	}
+
+	// Delete the second EndpointSlice and verify live Delete empties the endpoint list.
+	if err := client.DiscoveryV1().EndpointSlices("infergrid").Delete(ctx, secondSlice.Name, metav1.DeleteOptions{}); err != nil {
+		t.Fatalf("delete second EndpointSlice: %v", err)
+	}
+	eps = waitForCondition("0 endpoints after both slices deleted", func(eps []Endpoint) bool {
 		return len(eps) == 0
 	})
 	if len(provider.Endpoints()) != 0 {
