@@ -1,0 +1,49 @@
+# OS / Editor
+.DS_Store
+*.swp
+*.swo
+*~
+.vscode/
+.idea/
+
+# Go
+router/bin/
+*.test
+*.out
+coverage.html
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+.pytest_cache/
+.ruff_cache/
+*.egg-info/
+dist/
+build/
+
+# Terraform (never commit state or secret vars)
+**/.terraform/
+*.tfstate
+*.tfstate.*
+*.tfvars
+!*.tfvars.example
+.terraform.lock.hcl.bak
+crash.log
+
+# Ansible generated / secrets
+ansible/inventory/gcp.ini
+ansible/*.retry
+kubeconfig*
+*.pem
+*.key
+
+# Local secrets & env
+.env
+.env.*
+!.env.example
+
+# Temporary benchmark scratch outputs (committed results live in results/)
+tmp/
+scratch/
