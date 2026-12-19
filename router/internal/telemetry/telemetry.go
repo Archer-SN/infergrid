@@ -61,7 +61,8 @@ var (
 // infergrid_router_* metric vectors, and the OpenTelemetry TracerProvider.
 // All exported methods are safe for concurrent use.
 type Telemetry struct {
-	registry *prometheus.Registry
+	registry       *prometheus.Registry
+	metricsHandler http.Handler
 
 	requestsTotal       *prometheus.CounterVec
 	routingDecisionSecs *prometheus.HistogramVec
@@ -76,6 +77,7 @@ type Telemetry struct {
 	tracer         trace.Tracer
 
 	shutdownOnce sync.Once
+	shutdownErr  error
 	shutdownFn   func(context.Context) error
 }
 
@@ -93,6 +95,9 @@ func New(ctx context.Context, cfg config.TelemetryConfig) (*Telemetry, error) {
 
 	t := &Telemetry{
 		registry: reg,
+		metricsHandler: promhttp.HandlerFor(reg, promhttp.HandlerOpts{
+			Registry: reg,
+		}),
 		requestsTotal: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "infergrid_router_requests_total",
 			Help: "Total number of inference requests handled by the router.",
@@ -211,12 +216,10 @@ func (t *Telemetry) Registry() *prometheus.Registry {
 	return t.registry
 }
 
-// MetricsHandler returns an HTTP handler exposing the dedicated Prometheus
-// registry in standard Prometheus text exposition format.
+// MetricsHandler returns the cached HTTP handler exposing the dedicated
+// Prometheus registry in standard Prometheus text exposition format.
 func (t *Telemetry) MetricsHandler() http.Handler {
-	return promhttp.HandlerFor(t.registry, promhttp.HandlerOpts{
-		Registry: t.registry,
-	})
+	return t.metricsHandler
 }
 
 // RecordRequest increments infergrid_router_requests_total for the given
@@ -277,15 +280,15 @@ func (t *Telemetry) Tracer() trace.Tracer {
 }
 
 // Shutdown flushes and shuts down the OpenTelemetry TracerProvider. Shutdown is
-// safe to call multiple times.
+// safe to call multiple times or concurrently; every caller receives the error
+// (if any) produced by the single underlying shutdown execution.
 func (t *Telemetry) Shutdown(ctx context.Context) error {
-	var shutdownErr error
 	t.shutdownOnce.Do(func() {
 		if t.shutdownFn != nil {
-			shutdownErr = t.shutdownFn(ctx)
+			t.shutdownErr = t.shutdownFn(ctx)
 		}
 	})
-	return shutdownErr
+	return t.shutdownErr
 }
 
 func nonNegativeSeconds(d time.Duration) float64 {

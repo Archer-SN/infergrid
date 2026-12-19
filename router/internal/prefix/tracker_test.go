@@ -559,10 +559,73 @@ func TestTracker_EdgeCasesAndDefaults(t *testing.T) {
 		}
 	}
 
-	// Multi-part text concatenation in a single multimodal message.
-	multiParts := []byte(`{"messages":[{"role":"user","content":[{"type":"text","text":"First long text segment for prefix caching."},{"type":"text","text":"Second long text segment for prefix caching."}]}]}`)
+	// Multi-part text concatenation in a single multimodal message, plus budget cap truncation.
+	multiParts := []byte(`{"messages":[{"role":"user","content":[{"type":"text","text":"First long text segment for prefix caching."},{"type":"text","text":"Second long text segment for prefix caching."},{"type":"text","text":"Third segment beyond tight cap."}]}]}`)
 	if got := ExtractAndChunk(multiParts, 64, 4096); len(got) == 0 {
 		t.Fatalf("expected non-empty hashes for multi-part text message")
+	}
+	if got := ExtractAndChunk(multiParts, 16, 48); len(got) != 3 {
+		t.Fatalf("bounded multi-part extraction yielded %d blocks, want 3 (48/16)", len(got))
+	}
+	// Multi-message request exceeding maxPrefixBytes must stop scanning once budget is filled.
+	manyMsgs := []byte(fmt.Sprintf(
+		`{"messages":[{"role":"system","content":%q},{"role":"user","content":%q},{"role":"assistant","content":%q}]}`,
+		strings.Repeat("x", 100), strings.Repeat("y", 100), strings.Repeat("z", 100),
+	))
+	if got := ExtractAndChunk(manyMsgs, 32, 64); len(got) != 2 {
+		t.Fatalf("bounded multi-message extraction yielded %d blocks, want 2 (64/32)", len(got))
+	}
+
+	// Malformed/non-string content and prompt JSON shapes return nil safely.
+	for _, body := range []string{
+		`{"prompt":12345}`,
+		`{"prompt":{"nested":"object"}}`,
+		`{"messages":[{"role":"user","content":12345}]}`,
+		`{"messages":[{"role":"user","content":{"nested":"object"}}]}`,
+	} {
+		if got := ExtractAndChunk([]byte(body), 64, 4096); len(got) != 0 {
+			t.Errorf("ExtractAndChunk(%s) = %v, want nil", body, got)
+		}
+	}
+
+	// Branching prefixes on the same replica: sharing [1, 2] with two branches [3, 4] and [5, 6]
+	// must evict oldest branch leaves first while preserving the shared root [1, 2].
+	trBranch := NewTracker(config.PrefixConfig{
+		MaxBlocksPerReplica:       5,
+		EvictionPressureThreshold: 0.70, // custom threshold -> baseline 0.65
+	})
+	trBranch.Record("r1", []uint64{1, 2, 3, 4})
+	trBranch.Record("r1", []uint64{1, 2, 5, 6})
+	// Shared [1, 2] + branch2 [5, 6] + surviving [3] = 5 blocks; leaf [4] evicted and pruned.
+	if got := trBranch.CachedBlocks("r1"); got != 5 || trBranch.TrieNodeCount() != 5 {
+		t.Fatalf("branching trie counts: cached=%d nodes=%d, want 5/5", trBranch.CachedBlocks("r1"), trBranch.TrieNodeCount())
+	}
+	if r2 := trBranch.MatchRatios([]uint64{1, 2, 5, 6}, []string{"r1"})["r1"]; math.Abs(r2-1.0) > 1e-9 {
+		t.Fatalf("newer branch ratio = %v, want 1.0", r2)
+	}
+	if r1 := trBranch.MatchRatios([]uint64{1, 2, 3, 4}, []string{"r1"})["r1"]; math.Abs(r1-0.75) > 1e-9 {
+		t.Fatalf("older branch ratio = %v, want 0.75", r1)
+	}
+
+	// Custom EvictionPressureThreshold=0.70 derives baseline=0.65 (not hardcoded 0.80).
+	trCustom := NewTracker(config.PrefixConfig{
+		MaxBlocksPerReplica:       10,
+		EvictionPressureThreshold: 0.70,
+	})
+	trCustom.Record("r1", []uint64{1, 2, 3, 4, 5, 6, 7, 8, 9, 10})
+	trCustom.ApplyKVPressure("r1", math.Inf(-1))
+	if got := trCustom.CachedBlocks("r1"); got != 10 {
+		t.Fatalf("-Inf KV pressure altered cached blocks: got %d, want 10", got)
+	}
+	// At kvUsage=0.75 with baseline=0.65: keepFraction = 1.0 - 0.10 = 0.90 -> target = 9.
+	trCustom.ApplyKVPressure("r1", 0.75)
+	if got := trCustom.CachedBlocks("r1"); got != 9 {
+		t.Fatalf("custom threshold ApplyKVPressure(0.75): cached=%d, want 9", got)
+	}
+	// +Inf clamps to keepFraction=0.10 -> target = floor(1.0) = 1.
+	trCustom.ApplyKVPressure("r1", math.Inf(1))
+	if got := trCustom.CachedBlocks("r1"); got != 1 || trCustom.TrieNodeCount() != 1 {
+		t.Fatalf("+Inf KV pressure: cached=%d nodes=%d, want 1/1", trCustom.CachedBlocks("r1"), trCustom.TrieNodeCount())
 	}
 }
 

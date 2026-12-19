@@ -140,6 +140,20 @@ func (s *Scheduler) InFlight(replicaID string) int64 {
 	return counter.Load()
 }
 
+// RemoveReplica deletes replicaID from the local in-flight counter map when
+// service discovery removes a pod, preventing unbounded map growth across KEDA
+// scale-downs. Any previously dispatched Decision retains a direct pointer to
+// its *atomic.Int64 counter and decrements it safely upon Release without
+// resurrecting the retired map entry.
+func (s *Scheduler) RemoveReplica(replicaID string) {
+	if replicaID == "" {
+		return
+	}
+	s.mu.Lock()
+	delete(s.inFlight, replicaID)
+	s.mu.Unlock()
+}
+
 func (s *Scheduler) inFlightCounter(replicaID string) *atomic.Int64 {
 	s.mu.RLock()
 	counter := s.inFlight[replicaID]
@@ -166,10 +180,9 @@ func (s *Scheduler) selectRoundRobin(candidates []discovery.Endpoint, prefixBloc
 		ratio = s.tracker.MatchRatios(prefixBlocks, []string{ep.ID})[ep.ID]
 	}
 	return scoredCandidate{
-		endpoint:      ep,
-		score:         0,
-		prefixRatio:   ratio,
-		localInFlight: s.InFlight(ep.ID),
+		endpoint:    ep,
+		score:       0,
+		prefixRatio: ratio,
 	}
 }
 
@@ -299,7 +312,7 @@ func (s *Scheduler) pickWinner(scored []scoredCandidate, bestScore float64) scor
 	var minInFlight int64
 
 	for _, cand := range scored {
-		if bestScore-cand.score > scoreEpsilon {
+		if math.IsNaN(cand.score) || bestScore-cand.score > scoreEpsilon {
 			continue
 		}
 		if len(ties) == 0 || cand.localInFlight < minInFlight {

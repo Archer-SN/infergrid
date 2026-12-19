@@ -116,22 +116,21 @@ func canonicalizePrompt(body []byte, maxPrefixBytes int) []byte {
 	switch {
 	case len(payload.Messages) > 0:
 		for _, msg := range payload.Messages {
-			text := extractMessageText(msg.Content)
+			if len(buf) >= maxPrefixBytes {
+				break
+			}
+			textBudget := maxPrefixBytes - len(buf) - len(msg.Role) - 1
+			text := extractMessageText(msg.Content, textBudget)
 			if text != "" {
 				hasText = true
 			}
 			if msg.Role == "" && text == "" {
 				continue
 			}
-			if len(buf) < maxPrefixBytes {
-				buf = appendBoundedString(buf, msg.Role, maxPrefixBytes)
-				buf = appendBoundedByte(buf, '\n', maxPrefixBytes)
-				buf = appendBoundedString(buf, text, maxPrefixBytes)
-				buf = appendBoundedByte(buf, 0, maxPrefixBytes)
-			}
-			if hasText && len(buf) >= maxPrefixBytes {
-				break
-			}
+			buf = appendBoundedString(buf, msg.Role, maxPrefixBytes)
+			buf = appendBoundedByte(buf, '\n', maxPrefixBytes)
+			buf = appendBoundedString(buf, text, maxPrefixBytes)
+			buf = appendBoundedByte(buf, 0, maxPrefixBytes)
 		}
 	case len(payload.Prompt) > 0:
 		trimmed := bytes.TrimSpace(payload.Prompt)
@@ -148,18 +147,16 @@ func canonicalizePrompt(body []byte, maxPrefixBytes int) []byte {
 			var multi []string
 			if err := json.Unmarshal(trimmed, &multi); err == nil {
 				for i, s := range multi {
+					if len(buf) >= maxPrefixBytes {
+						break
+					}
 					if s != "" {
 						hasText = true
 					}
-					if len(buf) < maxPrefixBytes {
-						if i > 0 {
-							buf = appendBoundedByte(buf, 0, maxPrefixBytes)
-						}
-						buf = appendBoundedString(buf, s, maxPrefixBytes)
+					if i > 0 {
+						buf = appendBoundedByte(buf, 0, maxPrefixBytes)
 					}
-					if hasText && len(buf) >= maxPrefixBytes {
-						break
-					}
+					buf = appendBoundedString(buf, s, maxPrefixBytes)
 				}
 			}
 		}
@@ -173,13 +170,19 @@ func canonicalizePrompt(body []byte, maxPrefixBytes int) []byte {
 	return buf
 }
 
-func extractMessageText(raw json.RawMessage) string {
+func extractMessageText(raw json.RawMessage, maxBytes int) string {
+	if maxBytes <= 0 {
+		return ""
+	}
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
 		return ""
 	}
 	var text string
 	if err := json.Unmarshal(trimmed, &text); err == nil {
+		if len(text) > maxBytes {
+			return text[:maxBytes]
+		}
 		return text
 	}
 	var parts []contentPart
@@ -188,6 +191,9 @@ func extractMessageText(raw json.RawMessage) string {
 	}
 	var b strings.Builder
 	for _, part := range parts {
+		if b.Len() >= maxBytes {
+			break
+		}
 		if part.Type != "text" && part.Type != "input_text" && part.Type != "" {
 			continue
 		}
@@ -196,6 +202,14 @@ func extractMessageText(raw json.RawMessage) string {
 		}
 		if b.Len() > 0 {
 			b.WriteByte('\n')
+		}
+		rem := maxBytes - b.Len()
+		if rem <= 0 {
+			break
+		}
+		if len(part.Text) > rem {
+			b.WriteString(part.Text[:rem])
+			break
 		}
 		b.WriteString(part.Text)
 	}

@@ -11,7 +11,7 @@ import (
 const (
 	defaultMaxBlocksPerReplica       = 4096
 	defaultEvictionPressureThreshold = 0.85
-	kvPressureBaseline               = 0.80
+	kvPressureBaselineOffset         = 0.05
 	minKVKeepFraction                = 0.10
 )
 
@@ -67,6 +67,9 @@ func NewTracker(cfg config.PrefixConfig) *Tracker {
 func (t *Tracker) Record(replicaID string, blocks []uint64) {
 	if replicaID == "" || len(blocks) == 0 {
 		return
+	}
+	if len(blocks) > t.maxBlocksPerReplica {
+		blocks = blocks[:t.maxBlocksPerReplica]
 	}
 
 	t.mu.Lock()
@@ -172,13 +175,16 @@ func (t *Tracker) ApplyKVPressure(replicaID string, kvUsage float64) {
 		return
 	}
 
-	keepFraction := 1.0 - (kvUsage - kvPressureBaseline)
+	baseline := math.Max(0.0, t.evictionPressureThreshold-kvPressureBaselineOffset)
+	keepFraction := 1.0 - (kvUsage - baseline)
 	if keepFraction < minKVKeepFraction {
 		keepFraction = minKVKeepFraction
 	} else if keepFraction > 1.0 {
 		keepFraction = 1.0
 	}
-	target := int(math.Floor(keepFraction * float64(t.maxBlocksPerReplica)))
+	// Add 1e-9 epsilon before Floor to absorb 1-ULP IEEE-754 drift (for example,
+	// 0.85 - 0.05 = 0.7999999999999999) without rounding up genuine fractions.
+	target := int(math.Floor(keepFraction*float64(t.maxBlocksPerReplica) + 1e-9))
 
 	t.mu.Lock()
 	defer t.mu.Unlock()

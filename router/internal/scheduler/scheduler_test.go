@@ -439,3 +439,73 @@ func TestScheduler_PartialTieUniformSplit(t *testing.T) {
 		})
 	}
 }
+
+func TestScheduler_RemoveReplicaCleansMapSafelyWithActiveStreams(t *testing.T) {
+	t.Parallel()
+
+	s := New(config.Default().Scoring, nil, nil)
+	eps := testEndpoints("r0", "r1")
+
+	dec, err := s.Select(config.PolicyRoundRobin, eps, nil)
+	if err != nil {
+		t.Fatalf("Select error: %v", err)
+	}
+	if dec.Endpoint.ID != "r0" || s.InFlight("r0") != 1 {
+		t.Fatalf("expected r0 selected with InFlight=1, got id=%s inflight=%d", dec.Endpoint.ID, s.InFlight("r0"))
+	}
+
+	// Removing r0 while a stream is still active deletes the map entry without breaking Release.
+	s.RemoveReplica("r0")
+	if got := s.InFlight("r0"); got != 0 {
+		t.Fatalf("InFlight(r0) after RemoveReplica = %d, want 0", got)
+	}
+	// Release on the retired stream must be safe and must not resurrect r0 in s.inFlight.
+	dec.Release()
+	if got := s.InFlight("r0"); got != 0 {
+		t.Fatalf("InFlight(r0) after Release of retired stream = %d, want 0", got)
+	}
+
+	// Removing empty or unknown replica ID is a safe no-op.
+	s.RemoveReplica("")
+	s.RemoveReplica("nonexistent")
+}
+
+func TestScheduler_NaNMetricsSafetyAndDeepLeastQueue(t *testing.T) {
+	t.Parallel()
+
+	// r0 reports NaN queue metrics; scheduler must skip NaN score cleanly and pick healthy r1.
+	nanStore := newFakeMetricsStore(map[string]metrics.Snapshot{
+		"r0": {HasData: true, Metrics: metrics.ReplicaMetrics{RequestsRunning: math.NaN(), KVCacheUsage: 0.10}},
+		"r1": {HasData: true, Metrics: metrics.ReplicaMetrics{RequestsRunning: 2, KVCacheUsage: 0.40}},
+	})
+	for _, policy := range []string{config.PolicyPrefixKVAware, config.PolicyLeastQueue} {
+		s := New(config.Default().Scoring, nanStore, nil)
+		dec, err := s.Select(policy, testEndpoints("r0", "r1"), nil)
+		if err != nil {
+			t.Fatalf("Select(%s) with NaN metric error: %v", policy, err)
+		}
+		dec.Release()
+		if dec.Endpoint.ID != "r1" {
+			t.Fatalf("Select(%s) picked %s, want healthy r1 over NaN-scored r0", policy, dec.Endpoint.ID)
+		}
+		if math.IsNaN(dec.Score) {
+			t.Fatalf("Select(%s) returned NaN score", policy)
+		}
+	}
+
+	// least-queue must strictly differentiate queue depths exceeding QueueNorm (16).
+	deepStore := newFakeMetricsStore(map[string]metrics.Snapshot{
+		"r0": {HasData: true, Metrics: metrics.ReplicaMetrics{RequestsRunning: 16, RequestsWaiting: 20}}, // 36
+		"r1": {HasData: true, Metrics: metrics.ReplicaMetrics{RequestsRunning: 16, RequestsWaiting: 8}},  // 24
+		"r2": {HasData: true, Metrics: metrics.ReplicaMetrics{RequestsRunning: 16, RequestsWaiting: 14}}, // 30
+	})
+	sDeep := New(config.Default().Scoring, deepStore, nil)
+	dec, err := sDeep.Select(config.PolicyLeastQueue, testEndpoints("r0", "r1", "r2"), nil)
+	if err != nil {
+		t.Fatalf("Select deep least-queue error: %v", err)
+	}
+	dec.Release()
+	if dec.Endpoint.ID != "r1" {
+		t.Fatalf("deep least-queue picked %s, want r1 (depth 24 < 30 < 36)", dec.Endpoint.ID)
+	}
+}

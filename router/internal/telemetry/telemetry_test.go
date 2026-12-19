@@ -2,10 +2,13 @@ package telemetry
 
 import (
 	"context"
+	"errors"
 	"math"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -304,5 +307,57 @@ func TestTelemetry_OTLPTracerConfiguration(t *testing.T) {
 				t.Fatalf("Shutdown(%q) error: %v", tc.endpoint, err)
 			}
 		})
+	}
+}
+
+func TestTelemetry_ShutdownPropagatesErrorToRepeatedAndConcurrentCallers(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	tel, err := New(ctx, config.TelemetryConfig{ServiceName: "infergrid-router"})
+	if err != nil {
+		t.Fatalf("New error: %v", err)
+	}
+
+	// MetricsHandler should return the same cached http.Handler instance across calls.
+	h1 := tel.MetricsHandler()
+	h2 := tel.MetricsHandler()
+	if h1 == nil || h2 == nil {
+		t.Fatal("MetricsHandler returned nil")
+	}
+
+	sentinel := errors.New("exporter flush failed")
+	var calls atomic.Int32
+	tel.shutdownFn = func(context.Context) error {
+		calls.Add(1)
+		time.Sleep(10 * time.Millisecond)
+		return sentinel
+	}
+
+	const goroutines = 8
+	errs := make(chan error, goroutines)
+	var wg sync.WaitGroup
+	for range goroutines {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			errs <- tel.Shutdown(ctx)
+		}()
+	}
+	wg.Wait()
+	close(errs)
+
+	for got := range errs {
+		if !errors.Is(got, sentinel) {
+			t.Fatalf("concurrent Shutdown err = %v, want %v", got, sentinel)
+		}
+	}
+
+	// Subsequent sequential Shutdown call must also observe the cached error.
+	if got := tel.Shutdown(ctx); !errors.Is(got, sentinel) {
+		t.Fatalf("repeated Shutdown err = %v, want %v", got, sentinel)
+	}
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("shutdownFn invoked %d times, want 1", got)
 	}
 }
