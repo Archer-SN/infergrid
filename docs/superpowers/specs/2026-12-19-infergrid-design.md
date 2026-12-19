@@ -182,9 +182,10 @@ Every internal package communicates through minimal, explicit interfaces so inte
 #### `internal/telemetry`
 - **Router Prometheus Metrics (`/metrics`):**
   - `infergrid_router_requests_total{policy, replica, status_code}`
-  - `infergrid_router_routing_decision_seconds` (histogram)
+  - `infergrid_router_routing_decision_seconds{policy}` (histogram)
   - `infergrid_router_predicted_prefix_match_ratio{policy}` (histogram)
   - `infergrid_router_ttft_seconds{policy, replica}` (histogram)
+  - `infergrid_router_tpot_seconds{policy, replica}` (histogram)
   - `infergrid_router_e2e_latency_seconds{policy, replica}` (histogram)
   - `infergrid_router_backend_inflight{replica}` (gauge)
   - `infergrid_router_circuit_breaker_state{replica}` (gauge: 0=closed, 1=open, 2=half-open)

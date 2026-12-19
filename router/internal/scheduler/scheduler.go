@@ -292,30 +292,33 @@ func (s *Scheduler) selectPrefixKVAware(candidates []discovery.Endpoint, prefixB
 }
 
 // pickWinner chooses among all candidates within scoreEpsilon of bestScore by
-// lowest localInFlight first, breaking exact ties via a rotating start index
-// so cold-start traffic distributes evenly across replicas without RNG flakiness.
+// lowest localInFlight first, then rotates uniformly across only the exact
+// tied winners so partial ties distribute evenly regardless of slice position.
 func (s *Scheduler) pickWinner(scored []scoredCandidate, bestScore float64) scoredCandidate {
-	n := len(scored)
-	start := int((s.tieBreaker.Add(1) - 1) % uint64(n))
+	ties := make([]scoredCandidate, 0, len(scored))
+	var minInFlight int64
 
-	var (
-		winner scoredCandidate
-		found  bool
-	)
-	for offset := range n {
-		cand := scored[(start+offset)%n]
+	for _, cand := range scored {
 		if bestScore-cand.score > scoreEpsilon {
 			continue
 		}
-		if !found || cand.localInFlight < winner.localInFlight {
-			winner = cand
-			found = true
+		if len(ties) == 0 || cand.localInFlight < minInFlight {
+			minInFlight = cand.localInFlight
+			ties = append(ties[:0], cand)
+		} else if cand.localInFlight == minInFlight {
+			ties = append(ties, cand)
 		}
 	}
-	if !found {
-		return scored[start]
+
+	switch len(ties) {
+	case 0:
+		return scored[0]
+	case 1:
+		return ties[0]
+	default:
+		idx := int((s.tieBreaker.Add(1) - 1) % uint64(len(ties)))
+		return ties[idx]
 	}
-	return winner
 }
 
 func (s *Scheduler) getSnapshot(replicaID string) (metrics.Snapshot, bool) {

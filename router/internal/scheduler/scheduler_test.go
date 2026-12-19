@@ -403,3 +403,39 @@ func TestScheduler_ZeroConfigDefaultsAndClamping(t *testing.T) {
 		t.Fatalf("least-queue r0 PredictedPrefixRatio = %v, want 1.0", decLQ.PredictedPrefixRatio)
 	}
 }
+
+func TestScheduler_PartialTieUniformSplit(t *testing.T) {
+	t.Parallel()
+
+	// 2 of 5 replicas (r0, r1) tie identically on score and localInFlight,
+	// while r2, r3, r4 are strictly busier. Selections must split 50/50
+	// between r0 and r1 rather than skewing 80/20 toward r0.
+	store := newFakeMetricsStore(map[string]metrics.Snapshot{
+		"r0": {HasData: true, Metrics: metrics.ReplicaMetrics{KVCacheUsage: 0.20, RequestsRunning: 1}},
+		"r1": {HasData: true, Metrics: metrics.ReplicaMetrics{KVCacheUsage: 0.20, RequestsRunning: 1}},
+		"r2": {HasData: true, Metrics: metrics.ReplicaMetrics{KVCacheUsage: 0.60, RequestsRunning: 4}},
+		"r3": {HasData: true, Metrics: metrics.ReplicaMetrics{KVCacheUsage: 0.70, RequestsRunning: 5}},
+		"r4": {HasData: true, Metrics: metrics.ReplicaMetrics{KVCacheUsage: 0.80, RequestsRunning: 6}},
+	})
+	eps := testEndpoints("r0", "r1", "r2", "r3", "r4")
+
+	for _, policy := range []string{config.PolicyPrefixKVAware, config.PolicyLeastQueue} {
+		t.Run(policy, func(t *testing.T) {
+			t.Parallel()
+			s := New(config.Default().Scoring, store, nil)
+			counts := map[string]int{}
+			const total = 100
+			for range total {
+				dec, err := s.Select(policy, eps, nil)
+				if err != nil {
+					t.Fatalf("Select(%s) error: %v", policy, err)
+				}
+				counts[dec.Endpoint.ID]++
+				dec.Release()
+			}
+			if counts["r0"] != 50 || counts["r1"] != 50 || len(counts) != 2 {
+				t.Fatalf("%s partial-tie distribution over %d runs = %v, want exact 50/50 split between r0 and r1", policy, total, counts)
+			}
+		})
+	}
+}

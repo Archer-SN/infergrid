@@ -94,7 +94,7 @@ sequenceDiagram
     S->>T: MatchRatios(blocks, candidates)
     T-->>S: map[replicaID]prefixMatchRatio
     S-->>P: Decision(endpoint, score, ratio, Release) + atomic InFlight++
-    P->>O: Record infergrid.route span + infergrid_router_routing_decision_seconds
+    P->>O: Record infergrid.route span + infergrid_router_routing_decision_seconds{policy}
 
     P->>V: Forward verbatim body bytes + headers
     alt Pre-first-byte dial error or 502/503
@@ -161,7 +161,7 @@ $$\text{target} = \left\lfloor \left(1.0 - (u - 0.80)\right) \cdot \text{MaxBloc
 1. The proxy forwards the untouched request body to the selected replica's direct pod IP using pooled HTTP/1.1 connections (`DialTimeout = 3s`, `ResponseHeaderTimeout = 120s`). If upstream headers are not received before `ResponseHeaderTimeout` expires, the proxy returns an OpenAI-compatible `504 Gateway Timeout` JSON error.
 2. Before writing the response body, the proxy attaches observability headers — `X-InferGrid-Replica`, `X-InferGrid-Policy`, and `X-InferGrid-Prefix-Match` — enabling transparent policy auditing via `curl -i` and automated benchmark attribution.
 3. For `text/event-stream` responses, the proxy performs **unbuffered (zero-buffering) SSE streaming**: response lines pass through userspace for passive TTFT/TPOT observation, and the proxy writes and calls `http.Flusher.Flush()` on **every chunk**, ensuring zero artificial proxy buffering latency.
-4. While streaming, the proxy passively inspects `data: {...}` lines for non-empty `delta.content` (chat completions) or `text` (completions) fields without buffering the stream. On the first content token, it records TTFT (`infergrid_router_ttft_seconds`) and emits the OpenTelemetry span event `first_token_received` (with TTFT in ms) on `infergrid.upstream_stream`. For every subsequent non-empty content chunk, it increments a per-stream token-chunk counter; upon stream completion, it computes approximate Time-Per-Output-Token (TPOT) from the post-TTFT duration and observed token-chunk count, records TPOT alongside `infergrid_router_e2e_latency_seconds` in Prometheus histograms and `infergrid.upstream_stream` OpenTelemetry span attributes, increments `infergrid_router_requests_total`, records the prefix blocks into `prefix.Tracker` for the winning replica (on HTTP 2xx), and invokes `Decision.Release()`.
+4. While streaming, the proxy passively inspects `data: {...}` lines for non-empty `delta.content` (chat completions) or `text` (completions) fields without buffering the stream. On the first content token, it records TTFT (`infergrid_router_ttft_seconds{policy, replica}`) and emits the OpenTelemetry span event `first_token_received` (with TTFT in ms) on `infergrid.upstream_stream`. For every subsequent non-empty content chunk, it increments a per-stream token-chunk counter; upon stream completion, it computes approximate Time-Per-Output-Token (TPOT) from the post-TTFT duration and observed token-chunk count, records TPOT (`infergrid_router_tpot_seconds{policy, replica}`) alongside `infergrid_router_e2e_latency_seconds{policy, replica}` in Prometheus histograms and `infergrid.upstream_stream` OpenTelemetry span attributes, increments `infergrid_router_requests_total{policy, replica, status_code}`, records the prefix blocks into `prefix.Tracker` for the winning replica (on HTTP 2xx), and invokes `Decision.Release()`.
 
 ### Stage 6: Closed-Loop Observability, Alerting & KEDA Autoscaling
 
