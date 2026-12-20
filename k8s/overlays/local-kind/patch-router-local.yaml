@@ -1,0 +1,52 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: infergrid-router-config
+  namespace: infergrid
+data:
+  router.yaml: |
+    listen_addr: ":8080"
+    metrics_addr: ":9090"
+    default_policy: "prefix-kv-aware"
+    shutdown_timeout: 15s
+    discovery:
+      mode: "k8s"
+      k8s_namespace: "infergrid"
+      k8s_service_name: "vllm-headless"
+      k8s_target_port: 8000
+    scrape:
+      interval: 250ms
+      timeout: 200ms
+      stale_threshold: 3
+    prefix:
+      block_size_bytes: 64
+      max_prefix_bytes: 65536
+      max_blocks_per_replica: 320
+      eviction_pressure_threshold: 0.85
+    scoring:
+      prefix_weight: 1.0
+      kv_weight: 0.65
+      queue_weight: 0.50
+      queue_norm: 12.0
+      kv_saturation_threshold: 0.90
+      saturation_penalty: 2.0
+      stale_penalty: 0.75
+    proxy:
+      response_header_timeout: 60s
+      dial_timeout: 2s
+      circuit_failure_threshold: 3
+      circuit_base_backoff: 2s
+      circuit_max_backoff: 15s
+      max_body_bytes: 4194304
+    telemetry:
+      service_name: "infergrid-router"
+      otlp_endpoint: "otel-collector.observability.svc.cluster.local:4317"
+      otlp_insecure: true
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: infergrid-router
+  namespace: infergrid
+spec:
+  replicas: 1

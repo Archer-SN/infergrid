@@ -1,0 +1,94 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: vllm
+  namespace: infergrid
+spec:
+  replicas: 2
+  # On a 2-node single-GPU cluster, maxSurge: 0 + maxUnavailable: 1 allows in-place
+  # rolling model upgrades without deadlocking on a nonexistent 3rd GPU.
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 1
+      maxSurge: 0
+  template:
+    spec:
+      nodeSelector:
+        accelerator: nvidia-l4
+      tolerations:
+        - key: nvidia.com/gpu
+          operator: Equal
+          value: present
+          effect: NoSchedule
+      # Spread vLLM pods across distinct GPU worker nodes.
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: DoNotSchedule
+          labelSelector:
+            matchLabels:
+              app.kubernetes.io/name: vllm
+      containers:
+        - name: vllm
+          image: vllm/vllm-openai:v0.8.5
+          imagePullPolicy: IfNotPresent
+          args:
+            - "--model"
+            - "Qwen/Qwen2.5-7B-Instruct-AWQ"
+            - "--quantization"
+            - "awq"
+            - "--dtype"
+            - "half"
+            - "--enable-prefix-caching"
+            - "--enable-chunked-prefill"
+            - "--gpu-memory-utilization"
+            - "0.90"
+            - "--max-model-len"
+            - "8192"
+            - "--port"
+            - "8000"
+          env:
+            - name: HF_HOME
+              value: "/var/lib/infergrid/hf-cache"
+            - name: VLLM_USE_V1
+              value: "1"
+            - name: HUGGING_FACE_HUB_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: hf-token
+                  key: token
+                  optional: true
+          resources:
+            requests:
+              cpu: "2"
+              memory: 10Gi
+              nvidia.com/gpu: "1"
+            limits:
+              cpu: "4"
+              memory: 14Gi
+              nvidia.com/gpu: "1"
+          volumeMounts:
+            - name: hf-cache
+              mountPath: /var/lib/infergrid/hf-cache
+            - name: dshm
+              mountPath: /dev/shm
+          # 5-minute startup budget (60 * 5s) for HuggingFace weight load + CUDA graph capture.
+          startupProbe:
+            httpGet:
+              path: /health
+              port: http
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 60
+      volumes:
+        # Per-node hostPath provisioned by Ansible base_linux role (avoids K3s local-path
+        # ReadWriteOnce PVC scheduling deadlock across multi-node single-GPU workers).
+        - name: hf-cache
+          hostPath:
+            path: /var/lib/infergrid/hf-cache
+            type: DirectoryOrCreate
+        - name: dshm
+          emptyDir:
+            medium: Memory
+            sizeLimit: 2Gi

@@ -1,0 +1,120 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: infergrid-router
+  namespace: infergrid
+  labels:
+    app.kubernetes.io/name: infergrid-router
+    app.kubernetes.io/component: router
+    app.kubernetes.io/part-of: infergrid
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: infergrid-router
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: infergrid-router
+        app.kubernetes.io/component: router
+        app.kubernetes.io/part-of: infergrid
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "9090"
+        prometheus.io/path: "/metrics"
+    spec:
+      serviceAccountName: infergrid-router
+      terminationGracePeriodSeconds: 40
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: router
+          image: infergrid-router:local
+          imagePullPolicy: IfNotPresent
+          args:
+            - "-config"
+            - "/etc/infergrid/router.yaml"
+          ports:
+            - name: http
+              containerPort: 8080
+              protocol: TCP
+            - name: metrics
+              containerPort: 9090
+              protocol: TCP
+          volumeMounts:
+            - name: config
+              mountPath: /etc/infergrid
+              readOnly: true
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              cpu: "1"
+              memory: 512Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 3
+            periodSeconds: 10
+            timeoutSeconds: 2
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: http
+            initialDelaySeconds: 3
+            periodSeconds: 5
+            timeoutSeconds: 2
+      volumes:
+        - name: config
+          configMap:
+            name: infergrid-router-config
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: infergrid-router
+  namespace: infergrid
+  labels:
+    app.kubernetes.io/name: infergrid-router
+    app.kubernetes.io/part-of: infergrid
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: infergrid-router
+  ports:
+    - name: http
+      port: 8080
+      targetPort: http
+    - name: metrics
+      port: 9090
+      targetPort: metrics
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: infergrid-router-pdb
+  namespace: infergrid
+  labels:
+    app.kubernetes.io/name: infergrid-router
+    app.kubernetes.io/part-of: infergrid
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: infergrid-router

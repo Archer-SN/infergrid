@@ -1,0 +1,54 @@
+apiVersion: keda.sh/v1alpha1
+kind: ScaledObject
+metadata:
+  name: vllm-kv-queue-scaler
+  namespace: infergrid
+  labels:
+    app.kubernetes.io/name: vllm
+    app.kubernetes.io/part-of: infergrid
+  annotations:
+    argocd.argoproj.io/sync-wave: "3"
+spec:
+  scaleTargetRef:
+    name: vllm
+  pollingInterval: 10
+  cooldownPeriod: 180
+  minReplicaCount: 2
+  maxReplicaCount: 6
+  advanced:
+    horizontalPodAutoscalerConfig:
+      behavior:
+        scaleUp:
+          stabilizationWindowSeconds: 15
+          policies:
+            - type: Pods
+              value: 2
+              periodSeconds: 30
+        scaleDown:
+          # Conservative 180s scale-down stabilization prevents thrashing expensive
+          # 30-90s GPU model-weight cold starts across brief traffic troughs.
+          stabilizationWindowSeconds: 180
+          policies:
+            - type: Pods
+              value: 1
+              periodSeconds: 60
+  triggers:
+    # CRITICAL: metricType: Value is required for pre-aggregated max()/avg() PromQL queries;
+    # KEDA's default AverageValue divides the scalar by currentReplicas and breaks scale-out.
+    - type: prometheus
+      metricType: Value
+      metadata:
+        serverAddress: http://prometheus.observability.svc.cluster.local:9090
+        metricName: infergrid_vllm_waiting_requests_max
+        query: max(vllm:num_requests_waiting{namespace="infergrid"})
+        # Accounts for K8s HPA's 10% tolerance band: threshold 4 engages at >= 5 waiting requests.
+        threshold: "4"
+    - type: prometheus
+      metricType: Value
+      metadata:
+        serverAddress: http://prometheus.observability.svc.cluster.local:9090
+        metricName: infergrid_vllm_kv_cache_usage_avg
+        # Supports vLLM V1 primary (vllm:kv_cache_usage_perc) with V0 fallback alias.
+        query: avg(vllm:kv_cache_usage_perc{namespace="infergrid"} or vllm:gpu_cache_usage_perc{namespace="infergrid"})
+        # Threshold 0.72 accounts for HPA's 10% tolerance band -> engages at > 0.792 (~0.80 effective).
+        threshold: "0.72"

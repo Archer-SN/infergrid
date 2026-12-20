@@ -1,0 +1,39 @@
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: infergrid-router
+  namespace: infergrid
+  labels:
+    app.kubernetes.io/name: infergrid-router
+    app.kubernetes.io/part-of: infergrid
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: infergrid-router-endpointslices
+  namespace: infergrid
+  labels:
+    app.kubernetes.io/name: infergrid-router
+    app.kubernetes.io/part-of: infergrid
+rules:
+  # Least-privilege RBAC: read-only EndpointSlice watch strictly inside the infergrid namespace.
+  - apiGroups: ["discovery.k8s.io"]
+    resources: ["endpointslices"]
+    verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: infergrid-router-endpointslices
+  namespace: infergrid
+  labels:
+    app.kubernetes.io/name: infergrid-router
+    app.kubernetes.io/part-of: infergrid
+subjects:
+  - kind: ServiceAccount
+    name: infergrid-router
+    namespace: infergrid
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: infergrid-router-endpointslices

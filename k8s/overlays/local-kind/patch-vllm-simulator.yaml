@@ -1,0 +1,54 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: vllm
+  namespace: infergrid
+spec:
+  replicas: 3
+  template:
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+      containers:
+        - name: vllm
+          image: infergrid-simulator:local
+          imagePullPolicy: IfNotPresent
+          env:
+            - name: SIM_REPLICA_ID
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: SIM_MODEL_NAME
+              value: "Qwen/Qwen2.5-7B-Instruct-AWQ"
+            - name: SIM_TOTAL_KV_BLOCKS
+              value: "320"
+            - name: SIM_MAX_NUM_SEQS
+              value: "12"
+            - name: SIM_BASE_PREFILL_OVERHEAD_MS
+              value: "18"
+            - name: SIM_PREFILL_MS_PER_TOKEN
+              value: "0.35"
+            - name: SIM_BASE_ITL_MS
+              value: "12"
+            - name: SIM_BATCH_CONTENTION_FACTOR
+              value: "0.05"
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              cpu: 500m
+              memory: 384Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          startupProbe:
+            httpGet:
+              path: /health
+              port: http
+            periodSeconds: 2
+            timeoutSeconds: 2
+            failureThreshold: 30
