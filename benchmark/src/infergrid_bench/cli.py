@@ -260,6 +260,14 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Exit non-zero if prefix-kv-aware does not beat round-robin on p99 TTFT at peak c.",
     )
+    cmp_p.add_argument(
+        "--no-isolate-prefixes",
+        action="store_true",
+        help=(
+            "Reuse identical prompt bytes across (concurrency, policy) cells instead of "
+            "namespacing each cell to prevent cross-policy KV-cache bleed."
+        ),
+    )
 
     # Subcommand: burst
     burst_p = sub.add_parser(
@@ -346,25 +354,18 @@ async def _run_compare(
             "in --policies"
         )
 
-    samples = generate_shared_prefix_workload(
-        num_requests=args.requests,
-        num_tenants=args.tenants,
-        system_prompt_tokens=args.system_tokens,
-        max_tokens=args.max_tokens,
-        model=args.model,
-        seed=args.seed,
-        zipf_skew=args.zipf_skew,
-    )
     theo_ratio = expected_prefix_sharing_ratio(
         num_requests=args.requests,
         num_tenants=args.tenants,
         system_prompt_tokens=args.system_tokens,
         zipf_skew=args.zipf_skew,
     )
+    isolate = not args.no_isolate_prefixes
     console.print(
         f"[bold]InferGrid Compare[/bold] target={args.base_url} requests={args.requests} "
         f"tenants={args.tenants} sys_tokens={args.system_tokens} "
-        f"zipf={args.zipf_skew:.2f} theoretical_prefix_reuse={theo_ratio:.2%}"
+        f"zipf={args.zipf_skew:.2f} isolate_prefixes={isolate} "
+        f"theoretical_prefix_reuse={theo_ratio:.2%}"
     )
 
     all_results: list[RequestResult] = []
@@ -372,6 +373,20 @@ async def _run_compare(
 
     for conc in concurrencies:
         for policy in policies:
+            # Namespace each (concurrency, policy) cell at byte 0 while holding the RNG seed
+            # constant so every policy sees the exact same tenant sequence without inheriting
+            # KV-cache state warmed by earlier cells.
+            prefix_ns = f"c{conc}-{policy}" if isolate else ""
+            samples = generate_shared_prefix_workload(
+                num_requests=args.requests,
+                num_tenants=args.tenants,
+                system_prompt_tokens=args.system_tokens,
+                max_tokens=args.max_tokens,
+                model=args.model,
+                seed=args.seed,
+                zipf_skew=args.zipf_skew,
+                prefix_namespace=prefix_ns,
+            )
             console.print(
                 f"  Running policy=[cyan]{policy}[/cyan] concurrency=[cyan]{conc}[/cyan] "
                 f"(warmup={args.warmup})..."

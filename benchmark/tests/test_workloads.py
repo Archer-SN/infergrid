@@ -105,6 +105,39 @@ def test_tenant_system_prompts_never_collide_on_first_block() -> None:
     assert len(set(tenant_first_blocks.values())) == 12
 
 
+def test_prefix_namespace_isolates_cells_while_preserving_tenant_sequence() -> None:
+    rr_samples = generate_shared_prefix_workload(
+        num_requests=32,
+        num_tenants=6,
+        system_prompt_tokens=64,
+        max_tokens=16,
+        model="qwen2.5-7b-sim",
+        seed=42,
+        prefix_namespace="c8-round-robin",
+    )
+    pkv_samples = generate_shared_prefix_workload(
+        num_requests=32,
+        num_tenants=6,
+        system_prompt_tokens=64,
+        max_tokens=16,
+        model="qwen2.5-7b-sim",
+        seed=42,
+        prefix_namespace="c8-prefix-kv-aware",
+    )
+    # Identical paired tenant sequence and user questions across policies (variance reduction).
+    assert [s.tenant_id for s in rr_samples] == [s.tenant_id for s in pkv_samples]
+    assert [s.messages[1]["content"] for s in rr_samples] == [
+        s.messages[1]["content"] for s in pkv_samples
+    ]
+    # Zero first-64-byte block collision between cells (no cross-policy KV-cache bleed).
+    rr_first = {s.messages[0]["content"].encode("utf-8")[:64] for s in rr_samples}
+    pkv_first = {s.messages[0]["content"].encode("utf-8")[:64] for s in pkv_samples}
+    assert rr_first.isdisjoint(pkv_first)
+    # Exact byte length preserved across namespaces.
+    assert all(len(s.messages[0]["content"].encode("utf-8")) == 256 for s in rr_samples)
+    assert all(len(s.messages[0]["content"].encode("utf-8")) == 256 for s in pkv_samples)
+
+
 def test_zipf_skew_concentrates_traffic_on_hot_tenants() -> None:
     uniform_samples = generate_shared_prefix_workload(
         num_requests=1000,

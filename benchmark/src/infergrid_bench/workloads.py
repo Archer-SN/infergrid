@@ -150,6 +150,7 @@ class WorkloadSpec(BaseModel):
     model: str = Field(min_length=1)
     seed: int = 42
     zipf_skew: float = Field(default=0.0, ge=0.0)
+    prefix_namespace: str = ""
 
     def expected_prefix_sharing_ratio(
         self, *, user_prompt_tokens: int = DEFAULT_USER_PROMPT_TOKENS
@@ -173,6 +174,7 @@ class WorkloadSpec(BaseModel):
             model=self.model,
             seed=self.seed,
             zipf_skew=self.zipf_skew,
+            prefix_namespace=self.prefix_namespace,
         )
 
 
@@ -189,11 +191,17 @@ def _zipf_probabilities(num_tenants: int, zipf_skew: float) -> list[float]:
     return [w / total for w in raw]
 
 
-def _build_tenant_system_prompt(tenant_idx: int, target_bytes: int, seed: int) -> str:
+def _build_tenant_system_prompt(
+    tenant_idx: int,
+    target_bytes: int,
+    seed: int,
+    prefix_namespace: str = "",
+) -> str:
     """Build a deterministic, pure-ASCII multi-paragraph RAG context of exact ``target_bytes``.
 
-    The tenant discriminator is placed at byte offset 0 so no two tenants ever collide on the
-    router or simulator's first 64-byte chained FNV-1a prefix block.
+    The optional ``prefix_namespace`` and tenant discriminator are placed at byte offset 0 so
+    neither distinct tenants nor isolated benchmark cells ever collide on the router or
+    simulator's first 64-byte chained FNV-1a prefix block.
     """
     if target_bytes < 8:
         # Preserve strict per-tenant uniqueness even for tiny synthetic byte budgets.
@@ -204,8 +212,9 @@ def _build_tenant_system_prompt(tenant_idx: int, target_bytes: int, seed: int) -
     domain_name, domain_desc, topics = _DOMAINS[tenant_idx % len(_DOMAINS)]
     rng = random.Random(seed * 1_000_003 + tenant_idx * 9_973 + 17)
 
+    ns_tag = f"ns={prefix_namespace}|" if prefix_namespace else ""
     header = (
-        f"[T{tenant_idx:04d}|{tenant_id}|seed={seed}|domain={domain_name}]\n"
+        f"[{ns_tag}T{tenant_idx:04d}|{tenant_id}|seed={seed}|domain={domain_name}]\n"
         f"You are the dedicated technical assistant for {tenant_id}. "
         f"Ground every answer strictly in this organization's {domain_desc}.\n\n"
     )
@@ -277,6 +286,7 @@ def generate_shared_prefix_workload(
     model: str,
     seed: int = 42,
     zipf_skew: float = 0.0,
+    prefix_namespace: str = "",
 ) -> list[PromptSample]:
     """Deterministically generate multi-tenant shared-prefix OpenAI chat prompts.
 
@@ -306,7 +316,8 @@ def generate_shared_prefix_workload(
 
     target_bytes = system_prompt_tokens * 4
     tenant_prompts = [
-        _build_tenant_system_prompt(idx, target_bytes, seed) for idx in range(num_tenants)
+        _build_tenant_system_prompt(idx, target_bytes, seed, prefix_namespace=prefix_namespace)
+        for idx in range(num_tenants)
     ]
 
     rng = random.Random(seed)

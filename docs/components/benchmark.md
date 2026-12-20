@@ -129,7 +129,7 @@ Consider $N_{\text{rep}}$ vLLM replicas with Automatic Prefix Caching enabled se
 
 `generate_shared_prefix_workload()` generates `num_tenants` rich, pure-ASCII multi-paragraph technical RAG contexts sized to **exact `system_prompt_tokens * 4` bytes** (matching the router and simulator's 64-byte $\approx$ 16-token block stride):
 
-- Every tenant prompt embeds its unique tenant discriminator at **byte offset 0** (`[T0000|tenant-00|...]`), guaranteeing that no two tenants ever collide on the first 64-byte chained FNV-1a block hash.
+- Every tenant prompt embeds its unique cell namespace (e.g., `ns=c8-prefix-kv-aware`) and tenant discriminator at **byte offset 0** (`[ns=...|T0000|tenant-00|...]`), guaranteeing both zero first-64-byte block hash collisions across tenants *and* zero cross-policy KV-cache bleed between sequential cells in `infergrid-bench compare` (while keeping the exact same RNG tenant-arrival sequence across policies for paired variance reduction). Pass `--no-isolate-prefixes` to opt out.
 - Every request appends a unique seeded user query (`[req-00042|case-...]`), ensuring only the shared system prefix is reusable while decode paths remain distinct.
 - Setting `--zipf-skew > 0` samples tenants from a discrete Zipf distribution $p_k \propto (k + 1)^{-\alpha}$, modeling skewed production workloads where a few hot tenants dominate traffic (and stressing anti-thrashing saturation shedding!).
 
@@ -210,6 +210,7 @@ Sweeps one or more routing policies across concurrency levels on an identical se
 | `--seed` | `42` | Deterministic RNG seed for workload generation |
 | `--output-dir` | `results/latest` | Output directory for JSONL, JSON, Markdown report, and 3 PNGs |
 | `--assert-prefix-beats-rr` | `false` | CI/E2E gate: exits code `2` unless `prefix-kv-aware` has strictly lower p99 TTFT than `round-robin` at peak concurrency |
+| `--no-isolate-prefixes` | `false` | Disable per-cell byte-0 prefix namespacing (by default each `(concurrency, policy)` cell uses a distinct namespace to prevent cross-policy KV-cache bleed) |
 
 ### `infergrid-bench burst`
 
