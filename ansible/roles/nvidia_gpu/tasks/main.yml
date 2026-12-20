@@ -1,0 +1,63 @@
+---
+- name: Install headless NVIDIA server driver and utilities
+  ansible.builtin.apt:
+    name:
+      - "{{ nvidia_gpu_driver_package }}"
+      - "{{ nvidia_gpu_utils_package }}"
+    state: present
+    update_cache: true
+  register: nvidia_gpu_driver_install
+
+- name: Reboot GPU node once after initial NVIDIA driver installation
+  ansible.builtin.reboot:
+    msg: "Rebooting to load newly installed NVIDIA kernel driver"
+    reboot_timeout: "{{ nvidia_gpu_reboot_timeout }}"
+  when: nvidia_gpu_driver_install.changed
+
+- name: Ensure /etc/apt/keyrings exists for NVIDIA container toolkit repository
+  ansible.builtin.file:
+    path: /etc/apt/keyrings
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: Download NVIDIA container toolkit GPG signing key
+  ansible.builtin.get_url:
+    url: https://nvidia.github.io/libnvidia-container/gpgkey
+    dest: /etc/apt/keyrings/nvidia-container-toolkit.asc
+    mode: "0644"
+
+- name: Configure NVIDIA container toolkit APT repository
+  ansible.builtin.copy:
+    dest: /etc/apt/sources.list.d/nvidia-container-toolkit.list
+    owner: root
+    group: root
+    mode: "0644"
+    content: |
+      deb [signed-by=/etc/apt/keyrings/nvidia-container-toolkit.asc] https://nvidia.github.io/libnvidia-container/stable/deb/$(ARCH) /
+
+- name: Install nvidia-container-toolkit
+  ansible.builtin.apt:
+    name: nvidia-container-toolkit
+    state: present
+    update_cache: true
+
+- name: Enable and start nvidia-persistenced to eliminate CUDA cold-init latency
+  ansible.builtin.service:
+    name: nvidia-persistenced
+    state: started
+    enabled: true
+  ignore_errors: true
+
+- name: Verify nvidia-smi succeeds on GPU worker
+  ansible.builtin.command:
+    cmd: nvidia-smi -L
+  register: nvidia_gpu_smi_check
+  changed_when: false
+
+- name: Confirm at least one NVIDIA GPU is visible to the kernel
+  ansible.builtin.assert:
+    that:
+      - "'GPU 0:' in nvidia_gpu_smi_check.stdout"
+    fail_msg: "nvidia-smi did not detect GPU 0 on {{ inventory_hostname }}"

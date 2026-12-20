@@ -1,0 +1,4 @@
+---
+dcgm_exporter_port: 9400
+dcgm_exporter_image: nvcr.io/nvidia/k8s/dcgm-exporter:3.3.8-3.6.0-ubuntu22.04
+dcgm_exporter_metrics_csv: /etc/dcgm-exporter/dcp-metrics-included.csv

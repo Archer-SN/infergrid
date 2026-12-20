@@ -1,0 +1,4 @@
+---
+nvidia_gpu_driver_package: nvidia-headless-550-server
+nvidia_gpu_utils_package: nvidia-utils-550-server
+nvidia_gpu_reboot_timeout: 300

@@ -1,0 +1,50 @@
+---
+- name: Verify GPU driver health and DCGM telemetry on GPU worker nodes
+  hosts: gpu_workers
+  become: true
+  tasks:
+    - name: Check nvidia-smi reports healthy NVIDIA GPU
+      ansible.builtin.command:
+        cmd: nvidia-smi --query-gpu=name,memory.total,driver_version,temperature.gpu --format=csv,noheader
+      register: infergrid_nvidia_smi
+      changed_when: false
+
+    - name: Display detected GPU hardware
+      ansible.builtin.debug:
+        msg: "{{ inventory_hostname }} -> {{ infergrid_nvidia_smi.stdout }}"
+
+    - name: Verify DCGM Exporter serves GPU metrics on :9400/metrics
+      ansible.builtin.uri:
+        url: "http://127.0.0.1:9400/metrics"
+        return_content: true
+        status_code: 200
+      register: infergrid_dcgm_metrics
+
+    - name: Assert DCGM_FI_DEV_GPU_UTIL metric is present
+      ansible.builtin.assert:
+        that:
+          - "'DCGM_FI_DEV_GPU_UTIL' in infergrid_dcgm_metrics.content"
+          - "'DCGM_FI_DEV_FB_USED' in infergrid_dcgm_metrics.content"
+        fail_msg: "DCGM Exporter did not expose expected GPU metrics on {{ inventory_hostname }}"
+
+- name: Verify K3s cluster nodes advertise allocatable NVIDIA GPUs
+  hosts: control_plane
+  become: true
+  tasks:
+    - name: Query Kubernetes GPU node capacity
+      ansible.builtin.command:
+        cmd: >-
+          k3s kubectl get nodes -l accelerator=nvidia-l4
+          -o jsonpath='{range .items[*]}{.metadata.name}: nvidia.com/gpu={.status.allocatable.nvidia\.com/gpu}{"\n"}{end}'
+      register: infergrid_k8s_gpus
+      changed_when: false
+
+    - name: Display K3s allocatable GPUs
+      ansible.builtin.debug:
+        msg: "{{ infergrid_k8s_gpus.stdout_lines }}"
+
+    - name: Assert at least one allocatable NVIDIA GPU is registered in K3s
+      ansible.builtin.assert:
+        that:
+          - "'nvidia.com/gpu=1' in infergrid_k8s_gpus.stdout"
+        fail_msg: "No allocatable nvidia.com/gpu=1 found on labeled GPU nodes"

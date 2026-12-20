@@ -1,0 +1,82 @@
+---
+- name: Create DCGM Exporter configuration directory
+  ansible.builtin.file:
+    path: /etc/dcgm-exporter
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: Install curated InferGrid DCGM telemetry metrics CSV
+  ansible.builtin.template:
+    src: dcp-metrics-included.csv.j2
+    dest: "{{ dcgm_exporter_metrics_csv }}"
+    owner: root
+    group: root
+    mode: "0644"
+
+- name: Install containerd and runc for host-level DCGM Exporter service
+  ansible.builtin.apt:
+    name:
+      - docker.io
+    state: present
+    update_cache: true
+
+- name: Configure NVIDIA runtime for host Docker daemon
+  ansible.builtin.command:
+    cmd: nvidia-ctk runtime configure --runtime=docker --set-as-default
+  register: dcgm_nvidia_ctk_docker
+  changed_when: "'Wrote updated config' in dcgm_nvidia_ctk_docker.stdout"
+
+- name: Restart and enable Docker daemon for DCGM Exporter
+  ansible.builtin.service:
+    name: docker
+    state: restarted
+    enabled: true
+  when: dcgm_nvidia_ctk_docker.changed
+
+- name: Install systemd unit running NVIDIA DCGM Exporter on :9400
+  ansible.builtin.copy:
+    dest: /etc/systemd/system/dcgm-exporter.service
+    owner: root
+    group: root
+    mode: "0644"
+    content: |
+      [Unit]
+      Description=NVIDIA DCGM Exporter for InferGrid GPU Telemetry
+      After=network-online.target docker.service
+      Requires=docker.service
+
+      [Service]
+      Restart=always
+      RestartSec=5s
+      ExecStartPre=-/usr/bin/docker rm -f infergrid-dcgm-exporter
+      ExecStart=/usr/bin/docker run --rm --name infergrid-dcgm-exporter \
+        --gpus all \
+        --cap-add SYS_ADMIN \
+        --network host \
+        -v {{ dcgm_exporter_metrics_csv }}:/etc/dcgm-exporter/dcp-metrics-included.csv:ro \
+        {{ dcgm_exporter_image }} \
+        -a :{{ dcgm_exporter_port }} \
+        -f /etc/dcgm-exporter/dcp-metrics-included.csv
+      ExecStop=/usr/bin/docker stop infergrid-dcgm-exporter
+
+      [Install]
+      WantedBy=multi-user.target
+  register: dcgm_unit_file
+
+- name: Reload systemd and enable dcgm-exporter service
+  ansible.builtin.systemd:
+    name: dcgm-exporter
+    daemon_reload: "{{ dcgm_unit_file.changed }}"
+    state: started
+    enabled: true
+
+- name: Wait for DCGM Exporter /metrics endpoint on :9400
+  ansible.builtin.uri:
+    url: "http://127.0.0.1:{{ dcgm_exporter_port }}/metrics"
+    status_code: 200
+  register: dcgm_health
+  retries: 12
+  delay: 5
+  until: dcgm_health.status == 200

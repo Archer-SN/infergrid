@@ -1,0 +1,62 @@
+---
+- name: Install essential Linux infrastructure and observability packages
+  ansible.builtin.apt:
+    name:
+      - ca-certificates
+      - chrony
+      - curl
+      - gnupg
+      - htop
+      - jq
+      - lsb-release
+      - net-tools
+      - pciutils
+    state: present
+    update_cache: true
+    cache_valid_time: 3600
+
+- name: Ensure chrony NTP daemon is enabled and running
+  ansible.builtin.service:
+    name: chrony
+    state: started
+    enabled: true
+
+- name: Disable active swap immediately for Kubernetes kubelet stability
+  ansible.builtin.command:
+    cmd: swapoff -a
+  changed_when: false
+
+- name: Comment out swap entries in /etc/fstab so swap stays disabled across reboots
+  ansible.builtin.replace:
+    path: /etc/fstab
+    regexp: '^([^#\s]+\s+\S+\s+swap\s+.*)$'
+    replace: '# \1'
+
+- name: Apply InferGrid network, memory, and inotify sysctl tuning
+  ansible.posix.sysctl:
+    name: "{{ item.key }}"
+    value: "{{ item.value }}"
+    sysctl_file: /etc/sysctl.d/99-infergrid.conf
+    state: present
+    reload: true
+  loop: "{{ base_linux_sysctls | dict2items }}"
+
+- name: Raise open file descriptor limits for high-concurrency streaming workloads
+  ansible.builtin.copy:
+    dest: /etc/security/limits.d/99-infergrid.conf
+    owner: root
+    group: root
+    mode: "0644"
+    content: |
+      * soft nofile {{ base_linux_nofile_limit }}
+      * hard nofile {{ base_linux_nofile_limit }}
+      root soft nofile {{ base_linux_nofile_limit }}
+      root hard nofile {{ base_linux_nofile_limit }}
+
+- name: Create per-node HuggingFace model cache directory (avoids RWO PVC multi-node deadlock)
+  ansible.builtin.file:
+    path: "{{ base_linux_hf_cache_dir }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0777"

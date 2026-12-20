@@ -1,0 +1,6 @@
+---
+k3s_version: v1.31.4+k3s1
+k3s_gpu_node_label: "accelerator=nvidia-l4"
+k3s_gpu_node_taint: "nvidia.com/gpu=present:NoSchedule"
+k3s_nvidia_device_plugin_manifest: "https://raw.githubusercontent.com/NVIDIA/k8s-device-plugin/v0.17.0/deployments/static/nvidia-device-plugin.yml"
+k3s_local_kubeconfig_dest: "{{ playbook_dir }}/../kubeconfig-gcp.yaml"

@@ -1,0 +1,91 @@
+---
+- name: Download pinned K3s install script
+  ansible.builtin.get_url:
+    url: https://get.k3s.io
+    dest: /usr/local/bin/k3s-install.sh
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: Bootstrap K3s server on control_plane
+  when: "'control_plane' in group_names"
+  block:
+    - name: Install K3s server with external TLS SAN for operator kubectl access
+      ansible.builtin.command:
+        cmd: /usr/local/bin/k3s-install.sh
+        creates: /usr/local/bin/k3s
+      environment:
+        INSTALL_K3S_VERSION: "{{ k3s_version }}"
+        INSTALL_K3S_EXEC: >-
+          server
+          --tls-san {{ k3s_server_public_ip }}
+          --node-ip {{ private_ip }}
+          --write-kubeconfig-mode 644
+          --disable traefik
+
+    - name: Wait for K3s node token file
+      ansible.builtin.wait_for:
+        path: /var/lib/rancher/k3s/server/node-token
+        timeout: 60
+
+    - name: Read K3s cluster join token
+      ansible.builtin.slurp:
+        src: /var/lib/rancher/k3s/server/node-token
+      register: k3s_token_raw
+
+    - name: Publish K3s join token as host fact
+      ansible.builtin.set_fact:
+        k3s_join_token: "{{ k3s_token_raw.content | b64decode | trim }}"
+
+    - name: Apply NVIDIA Kubernetes Device Plugin DaemonSet (with GPU taint toleration)
+      ansible.builtin.command:
+        cmd: "k3s kubectl apply -f {{ k3s_nvidia_device_plugin_manifest }}"
+      register: k3s_nvdp_apply
+      changed_when: "'created' in k3s_nvdp_apply.stdout or 'configured' in k3s_nvdp_apply.stdout"
+
+    - name: Fetch kubeconfig from control plane to local operator machine
+      ansible.builtin.fetch:
+        src: /etc/rancher/k3s/k3s.yaml
+        dest: "{{ k3s_local_kubeconfig_dest }}"
+        flat: true
+
+    - name: Rewrite local kubeconfig server address to control plane public IP
+      delegate_to: localhost
+      become: false
+      ansible.builtin.replace:
+        path: "{{ k3s_local_kubeconfig_dest }}"
+        regexp: 'https://127\.0\.0\.1:6443'
+        replace: "https://{{ k3s_server_public_ip }}:6443"
+
+- name: Join GPU worker nodes to K3s with NVIDIA containerd runtime and GPU labels/taints
+  when: "'gpu_workers' in group_names"
+  block:
+    - name: Install K3s agent with NVIDIA L4 label and NoSchedule GPU taint
+      ansible.builtin.command:
+        cmd: /usr/local/bin/k3s-install.sh
+        creates: /usr/local/bin/k3s-agent
+      environment:
+        INSTALL_K3S_VERSION: "{{ k3s_version }}"
+        K3S_URL: "https://{{ k3s_server_private_ip }}:6443"
+        K3S_TOKEN: "{{ hostvars[groups['control_plane'][0]]['k3s_join_token'] }}"
+        INSTALL_K3S_EXEC: >-
+          agent
+          --node-ip {{ private_ip }}
+          --node-label {{ k3s_gpu_node_label }}
+          --node-taint {{ k3s_gpu_node_taint }}
+
+    - name: Configure K3s containerd NVIDIA default runtime via nvidia-ctk
+      ansible.builtin.command:
+        cmd: >-
+          nvidia-ctk runtime configure
+          --runtime=containerd
+          --config=/var/lib/rancher/k3s/agent/etc/containerd/config.toml.tmpl
+          --set-as-default
+      register: k3s_nvidia_ctk
+      changed_when: "'Wrote updated config' in k3s_nvidia_ctk.stdout"
+
+    - name: Restart k3s-agent so containerd loads NVIDIA default runtime
+      ansible.builtin.service:
+        name: k3s-agent
+        state: restarted
+      when: k3s_nvidia_ctk.changed
