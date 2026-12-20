@@ -1,4 +1,4 @@
-.PHONY: help test test-go test-py lint build-router bench-local build-images clean
+.PHONY: help test test-go test-py lint validate-k8s build-router bench-local kind-up kind-down e2e-kind build-images clean
 
 CONTAINER_TOOL := $(shell if command -v docker >/dev/null 2>&1; then echo docker; else echo podman; fi)
 
@@ -29,6 +29,21 @@ bench-local: build-router ## Run 3-replica local simulator + Go router benchmark
 build-images: ## Build local container images for router and simulator
 	$(CONTAINER_TOOL) build -t infergrid-router:local router/
 	$(CONTAINER_TOOL) build -t infergrid-simulator:local simulator/
+
+validate-k8s: ## Validate all Kustomize overlays (k8s/base, local-kind, gpu-prod, observability)
+	kubectl kustomize k8s/base >/dev/null
+	kubectl kustomize k8s/overlays/local-kind >/dev/null
+	kubectl kustomize k8s/overlays/gpu-prod >/dev/null
+	kubectl kustomize observability >/dev/null
+
+kind-up: ## Create local kind cluster with observability, KEDA, and InferGrid local-kind overlay
+	./scripts/kind-up.sh
+
+kind-down: ## Delete the local InferGrid kind cluster
+	./scripts/kind-down.sh
+
+e2e-kind: ## Run E2E benchmark and Prometheus scrape assertions against running K8s cluster
+	./scripts/e2e-kind.sh
 
 clean: ## Remove local build binaries and temporary scratch artifacts
 	rm -rf router/bin tmp
