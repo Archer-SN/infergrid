@@ -120,7 +120,7 @@ def plot_pareto_throughput_vs_p99_ttft(
                         xytext=(6, 6),
                         fontsize=8.5,
                         color=style["color"],
-                        fontweight="medium",
+                        fontweight="normal",
                     )
 
             if slo_ttft_ms is not None:
@@ -293,7 +293,7 @@ def plot_goodput_comparison(
                             ha="center",
                             va="bottom",
                             fontsize=8.5,
-                            fontweight="semibold",
+                            fontweight="bold",
                             color="#1e293b",
                         )
 
