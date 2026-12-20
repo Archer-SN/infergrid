@@ -1,0 +1,13 @@
+---
+- name: Restart and enable Docker daemon for DCGM Exporter
+  ansible.builtin.service:
+    name: docker
+    state: restarted
+    enabled: true
+
+- name: Reload systemd and restart dcgm-exporter service
+  ansible.builtin.systemd:
+    name: dcgm-exporter
+    daemon_reload: true
+    state: restarted
+    enabled: true

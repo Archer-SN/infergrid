@@ -1,0 +1,5 @@
+---
+- name: Restart k3s-agent so containerd loads NVIDIA default runtime
+  ansible.builtin.service:
+    name: k3s-agent
+    state: restarted

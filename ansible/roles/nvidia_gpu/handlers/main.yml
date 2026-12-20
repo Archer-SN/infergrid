@@ -1,0 +1,5 @@
+---
+- name: Reboot GPU node once after initial NVIDIA driver installation
+  ansible.builtin.reboot:
+    msg: "Rebooting to load newly installed NVIDIA kernel driver"
+    reboot_timeout: "{{ nvidia_gpu_reboot_timeout }}"

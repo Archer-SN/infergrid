@@ -6,13 +6,10 @@
       - "{{ nvidia_gpu_utils_package }}"
     state: present
     update_cache: true
-  register: nvidia_gpu_driver_install
+  notify: Reboot GPU node once after initial NVIDIA driver installation
 
-- name: Reboot GPU node once after initial NVIDIA driver installation
-  ansible.builtin.reboot:
-    msg: "Rebooting to load newly installed NVIDIA kernel driver"
-    reboot_timeout: "{{ nvidia_gpu_reboot_timeout }}"
-  when: nvidia_gpu_driver_install.changed
+- name: Flush handlers so newly installed NVIDIA kernel module loads before toolkit checks
+  ansible.builtin.meta: flush_handlers
 
 - name: Ensure /etc/apt/keyrings exists for NVIDIA container toolkit repository
   ansible.builtin.file:
@@ -43,12 +40,15 @@
     state: present
     update_cache: true
 
-- name: Enable and start nvidia-persistenced to eliminate CUDA cold-init latency
+- name: Gather systemd service facts to check for nvidia-persistenced unit
+  ansible.builtin.service_facts:
+
+- name: Enable and start nvidia-persistenced when unit is installed
   ansible.builtin.service:
     name: nvidia-persistenced
     state: started
     enabled: true
-  ignore_errors: true
+  when: "'nvidia-persistenced.service' in ansible_facts.services"
 
 - name: Verify nvidia-smi succeeds on GPU worker
   ansible.builtin.command:

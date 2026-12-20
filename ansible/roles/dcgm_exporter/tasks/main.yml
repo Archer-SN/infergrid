@@ -14,8 +14,9 @@
     owner: root
     group: root
     mode: "0644"
+  notify: Reload systemd and restart dcgm-exporter service
 
-- name: Install containerd and runc for host-level DCGM Exporter service
+- name: Install Docker runtime for host-level DCGM Exporter service
   ansible.builtin.apt:
     name:
       - docker.io
@@ -25,15 +26,12 @@
 - name: Configure NVIDIA runtime for host Docker daemon
   ansible.builtin.command:
     cmd: nvidia-ctk runtime configure --runtime=docker --set-as-default
-  register: dcgm_nvidia_ctk_docker
-  changed_when: "'Wrote updated config' in dcgm_nvidia_ctk_docker.stdout"
+  register: dcgm_exporter_nvidia_ctk_docker
+  changed_when: "'Wrote updated config' in dcgm_exporter_nvidia_ctk_docker.stdout"
+  notify: Restart and enable Docker daemon for DCGM Exporter
 
-- name: Restart and enable Docker daemon for DCGM Exporter
-  ansible.builtin.service:
-    name: docker
-    state: restarted
-    enabled: true
-  when: dcgm_nvidia_ctk_docker.changed
+- name: Flush Docker runtime restart before starting DCGM Exporter
+  ansible.builtin.meta: flush_handlers
 
 - name: Install systemd unit running NVIDIA DCGM Exporter on :9400
   ansible.builtin.copy:
@@ -63,20 +61,23 @@
 
       [Install]
       WantedBy=multi-user.target
-  register: dcgm_unit_file
+  notify: Reload systemd and restart dcgm-exporter service
 
-- name: Reload systemd and enable dcgm-exporter service
+- name: Ensure dcgm-exporter service is enabled and running
   ansible.builtin.systemd:
     name: dcgm-exporter
-    daemon_reload: "{{ dcgm_unit_file.changed }}"
+    daemon_reload: true
     state: started
     enabled: true
+
+- name: Flush DCGM Exporter restart handlers
+  ansible.builtin.meta: flush_handlers
 
 - name: Wait for DCGM Exporter /metrics endpoint on :9400
   ansible.builtin.uri:
     url: "http://127.0.0.1:{{ dcgm_exporter_port }}/metrics"
     status_code: 200
-  register: dcgm_health
+  register: dcgm_exporter_health
   retries: 12
   delay: 5
-  until: dcgm_health.status == 200
+  until: dcgm_exporter_health.status == 200
