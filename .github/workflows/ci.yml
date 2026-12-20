@@ -1,0 +1,163 @@
+name: InferGrid CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  go-router:
+    name: Go Router (fmt, vet, race tests, build)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: router
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+          cache-dependency-path: router/go.sum
+
+      - name: Verify gofmt formatting
+        run: |
+          UNFORMATTED="$(gofmt -l .)"
+          if [ -n "$UNFORMATTED" ]; then
+            echo "Unformatted Go files:"
+            echo "$UNFORMATTED"
+            exit 1
+          fi
+
+      - name: Run go vet
+        run: go vet ./...
+
+      - name: Run unit tests with race detector and coverage
+        run: go test -race -count=1 -cover ./...
+
+      - name: Build static Linux binary
+        run: CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /tmp/infergrid-router ./cmd/infergrid-router
+
+  python-simulator-and-benchmark:
+    name: Python Simulator & Benchmark (ruff + pytest)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Lint & test simulator
+        working-directory: simulator
+        run: |
+          uv sync --frozen --all-extras
+          uv run ruff check src tests
+          uv run pytest -v
+
+      - name: Lint & test benchmark
+        working-directory: benchmark
+        run: |
+          uv sync --frozen --all-extras
+          uv run ruff check src tests
+          uv run pytest -v
+
+  k8s-and-observability:
+    name: Kubernetes, Kustomize, Grafana JSON & GitOps Validation
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install kubeconform
+        run: |
+          curl -fsSL https://github.com/yannh/kubeconform/releases/download/v0.6.7/kubeconform-linux-amd64.tar.gz | tar -xz -C /tmp
+          sudo mv /tmp/kubeconform /usr/local/bin/kubeconform
+
+      - name: Render & schema-validate all Kustomize overlays
+        run: |
+          for overlay in k8s/base k8s/overlays/local-kind k8s/overlays/gpu-prod observability; do
+            echo "=== Validating ${overlay} ==="
+            kubectl kustomize "${overlay}" | kubeconform -strict -ignore-missing-schemas -summary
+          done
+
+      - name: Validate Grafana dashboard JSONs and ArgoCD YAML syntax
+        run: |
+          python3 - <<'PY'
+          import glob, json, yaml
+          for f in sorted(glob.glob("observability/grafana/dashboards/*.json")):
+              data = json.load(open(f))
+              assert data.get("uid") and len(data.get("panels", [])) > 0, f"invalid dashboard: {f}"
+              print(f"OK JSON: {f}")
+          for f in sorted(glob.glob("gitops/**/*.yaml", recursive=True)):
+              docs = list(yaml.safe_load_all(open(f)))
+              assert docs and all(d is not None for d in docs), f"invalid YAML: {f}"
+              print(f"OK YAML: {f}")
+          PY
+
+  terraform:
+    name: Terraform Format & Validate (GCP GPU Cluster)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: terraform/gcp-gpu-cluster
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: "1.10.5"
+
+      - name: Check formatting
+        run: terraform fmt -check -recursive
+
+      - name: Init (no backend) & validate
+        run: |
+          terraform init -backend=false -input=false
+          terraform validate
+
+  ansible:
+    name: Ansible Syntax & Lint Check
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: ansible
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: astral-sh/setup-uv@v5
+
+      - name: Install ansible collections & verify playbook syntax
+        run: |
+          uvx --from ansible-core ansible-galaxy collection install -r requirements.yml
+          uvx --from ansible-core ansible-playbook -i inventory/example.ini playbooks/site.yml --syntax-check
+          uvx --from ansible-core ansible-playbook -i inventory/example.ini playbooks/verify-gpu.yml --syntax-check
+
+      - name: Run ansible-lint
+        run: uvx ansible-lint playbooks/site.yml playbooks/verify-gpu.yml
+
+  docker-builds:
+    name: Container Multi-Stage Builds (Router & Simulator)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Build infergrid-router distroless image
+        uses: docker/build-push-action@v6
+        with:
+          context: router
+          push: false
+          tags: infergrid-router:ci
+
+      - name: Build infergrid-simulator image
+        uses: docker/build-push-action@v6
+        with:
+          context: simulator
+          push: false
+          tags: infergrid-simulator:ci
