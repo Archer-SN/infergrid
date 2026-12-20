@@ -1,4 +1,4 @@
-.PHONY: help test test-go test-py lint validate-k8s build-router bench-local kind-up kind-down e2e-kind build-images clean
+.PHONY: help test test-go test-py lint validate-k8s build-router bench-local chaos-drill kind-up kind-down e2e-kind build-images clean
 
 CONTAINER_TOOL := $(shell if command -v docker >/dev/null 2>&1; then echo docker; else echo podman; fi)
 
@@ -25,6 +25,9 @@ build-router: ## Build the Go infergrid-router binary locally
 
 bench-local: build-router ## Run 3-replica local simulator + Go router benchmark and capture results
 	./scripts/run-local-benchmark.sh
+
+chaos-drill: build-router ## Run local SIGKILL failure drill verifying failover & breaker auto-recovery
+	./scripts/chaos-drill.sh
 
 build-images: ## Build local container images for router and simulator
 	$(CONTAINER_TOOL) build -t infergrid-router:local router/

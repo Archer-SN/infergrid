@@ -68,7 +68,7 @@ for i in 1 2 3; do
     SIM_PREFILL_MS_PER_TOKEN=0.35 \
     SIM_BASE_ITL_MS=12 \
     SIM_BATCH_CONTENTION_FACTOR=0.05 \
-    exec uv run infergrid-sim
+    exec "${ROOT_DIR}/simulator/.venv/bin/infergrid-sim"
   ) >"${LOG_DIR}/sim-${i}.log" 2>&1 &
   PIDS+=($!)
 done
