@@ -1,0 +1,254 @@
+{
+  "uid": "infergrid-gpu-vllm-engine",
+  "title": "InferGrid — vLLM Engine & NVIDIA GPU Hardware (DCGM)",
+  "description": "USE method observability for vLLM PagedAttention KV-cache utilization, running/waiting queues, preemptions, and NVIDIA DCGM GPU hardware telemetry (SM util, VRAM, power, temperature, XID errors).",
+  "tags": ["infergrid", "vllm", "gpu", "dcgm"],
+  "timezone": "browser",
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "5s",
+  "time": { "from": "now-30m", "to": "now" },
+  "templating": {
+    "list": [
+      {
+        "name": "pod",
+        "label": "vLLM Pod",
+        "type": "query",
+        "datasource": { "type": "prometheus", "uid": "prometheus" },
+        "query": "label_values(vllm:num_requests_running{namespace=\"infergrid\"}, pod)",
+        "includeAll": true,
+        "multi": true,
+        "current": { "text": "All", "value": "$__all" },
+        "refresh": 2
+      }
+    ]
+  },
+  "panels": [
+    {
+      "id": 1,
+      "type": "stat",
+      "title": "Avg Cluster KV-Cache Usage",
+      "description": "vLLM V1 primary (vllm:kv_cache_usage_perc) with V0 fallback. KEDA engages ~80%, router sheds >90%.",
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": { "x": 0, "y": 0, "w": 6, "h": 4 },
+      "targets": [
+        {
+          "expr": "avg(vllm:kv_cache_usage_perc{namespace=\"infergrid\", pod=~\"$pod\"} or vllm:gpu_cache_usage_perc{namespace=\"infergrid\", pod=~\"$pod\"})",
+          "refId": "A"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit",
+          "decimals": 1,
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "value": null, "color": "green" },
+              { "value": 0.75, "color": "yellow" },
+              { "value": 0.90, "color": "red" }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": 2,
+      "type": "stat",
+      "title": "Max Waiting Queue Depth",
+      "description": "Peak waiting requests across vLLM replicas (KEDA scales out at >= 5).",
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": { "x": 6, "y": 0, "w": 6, "h": 4 },
+      "targets": [
+        {
+          "expr": "max(vllm:num_requests_waiting{namespace=\"infergrid\", pod=~\"$pod\"})",
+          "refId": "A"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "decimals": 0,
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "value": null, "color": "green" },
+              { "value": 3, "color": "yellow" },
+              { "value": 5, "color": "red" }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": 3,
+      "type": "stat",
+      "title": "Active Preemptions / min",
+      "description": "KV-cache sequence preemptions per minute (target: 0).",
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": { "x": 12, "y": 0, "w": 6, "h": 4 },
+      "targets": [
+        {
+          "expr": "sum(increase(vllm:num_preemptions_total{namespace=\"infergrid\", pod=~\"$pod\"}[1m]))",
+          "refId": "A"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "decimals": 1,
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "value": null, "color": "green" },
+              { "value": 0.1, "color": "red" }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": 4,
+      "type": "stat",
+      "title": "GPU XID Errors (5m)",
+      "description": "NVIDIA DCGM hardware/driver XID error count (gpu-prod only; 0 expected).",
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": { "x": 18, "y": 0, "w": 6, "h": 4 },
+      "targets": [
+        {
+          "expr": "sum(increase(DCGM_FI_DEV_XID_ERRORS[5m])) or vector(0)",
+          "refId": "A"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "decimals": 0,
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "value": null, "color": "green" },
+              { "value": 1, "color": "red" }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": 5,
+      "type": "timeseries",
+      "title": "KV-Cache Utilization per vLLM Pod",
+      "description": "Active PagedAttention KV block pool utilization per replica. Saturation shedding starts at 90%.",
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": { "x": 0, "y": 4, "w": 12, "h": 8 },
+      "targets": [
+        {
+          "expr": "vllm:kv_cache_usage_perc{namespace=\"infergrid\", pod=~\"$pod\"} or vllm:gpu_cache_usage_perc{namespace=\"infergrid\", pod=~\"$pod\"}",
+          "legendFormat": "{{pod}}",
+          "refId": "A"
+        }
+      ],
+      "fieldConfig": { "defaults": { "unit": "percentunit", "min": 0, "max": 1 } }
+    },
+    {
+      "id": 6,
+      "type": "timeseries",
+      "title": "Running vs. Waiting Request Queues per Pod",
+      "description": "Continuous batching concurrency and queueing pressure per vLLM pod.",
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": { "x": 12, "y": 4, "w": 12, "h": 8 },
+      "targets": [
+        {
+          "expr": "vllm:num_requests_running{namespace=\"infergrid\", pod=~\"$pod\"}",
+          "legendFormat": "Running ({{pod}})",
+          "refId": "A"
+        },
+        {
+          "expr": "vllm:num_requests_waiting{namespace=\"infergrid\", pod=~\"$pod\"}",
+          "legendFormat": "Waiting ({{pod}})",
+          "refId": "B"
+        }
+      ],
+      "fieldConfig": { "defaults": { "unit": "short" } }
+    },
+    {
+      "id": 7,
+      "type": "timeseries",
+      "title": "DCGM GPU Compute (SM) Utilization & Memory Bandwidth",
+      "description": "NVIDIA L4 GPU streaming multiprocessor utilization from DCGM Exporter (:9400/metrics).",
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": { "x": 0, "y": 12, "w": 12, "h": 8 },
+      "targets": [
+        {
+          "expr": "DCGM_FI_DEV_GPU_UTIL",
+          "legendFormat": "GPU Util {{Hostname}} gpu={{gpu}}",
+          "refId": "A"
+        },
+        {
+          "expr": "DCGM_FI_DEV_MEM_COPY_UTIL",
+          "legendFormat": "GDDR6 BW Util {{Hostname}} gpu={{gpu}}",
+          "refId": "B"
+        }
+      ],
+      "fieldConfig": { "defaults": { "unit": "percent", "min": 0, "max": 100 } }
+    },
+    {
+      "id": 8,
+      "type": "timeseries",
+      "title": "DCGM GPU Framebuffer VRAM (Used vs. Free MiB)",
+      "description": "Tracks NVIDIA L4 24 GB GDDR6 allocation (weights + KV-cache pool + CUDA graphs).",
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": { "x": 12, "y": 12, "w": 12, "h": 8 },
+      "targets": [
+        {
+          "expr": "DCGM_FI_DEV_FB_USED",
+          "legendFormat": "VRAM Used {{Hostname}} gpu={{gpu}}",
+          "refId": "A"
+        },
+        {
+          "expr": "DCGM_FI_DEV_FB_FREE",
+          "legendFormat": "VRAM Free {{Hostname}} gpu={{gpu}}",
+          "refId": "B"
+        }
+      ],
+      "fieldConfig": { "defaults": { "unit": "decmbytes" } }
+    },
+    {
+      "id": 9,
+      "type": "timeseries",
+      "title": "DCGM GPU Temperature (°C) & Power Draw (W)",
+      "description": "Thermal and power envelope monitoring for NVIDIA L4 (72W TDP).",
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": { "x": 0, "y": 20, "w": 12, "h": 7 },
+      "targets": [
+        {
+          "expr": "DCGM_FI_DEV_GPU_TEMP",
+          "legendFormat": "Temp °C {{Hostname}} gpu={{gpu}}",
+          "refId": "A"
+        },
+        {
+          "expr": "DCGM_FI_DEV_POWER_USAGE",
+          "legendFormat": "Power W {{Hostname}} gpu={{gpu}}",
+          "refId": "B"
+        }
+      ],
+      "fieldConfig": { "defaults": { "unit": "short" } }
+    },
+    {
+      "id": 10,
+      "type": "timeseries",
+      "title": "vLLM Preemption Rate per Pod",
+      "description": "Non-zero rates indicate active KV exhaustion; check KV saturation & KEDA scaling.",
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": { "x": 12, "y": 20, "w": 12, "h": 7 },
+      "targets": [
+        {
+          "expr": "rate(vllm:num_preemptions_total{namespace=\"infergrid\", pod=~\"$pod\"}[2m])",
+          "legendFormat": "Preemptions/s ({{pod}})",
+          "refId": "A"
+        }
+      ],
+      "fieldConfig": { "defaults": { "unit": "ops" } }
+    }
+  ]
+}

@@ -1,0 +1,68 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: prometheus-alert-rules
+  namespace: observability
+  labels:
+    app.kubernetes.io/name: prometheus
+    app.kubernetes.io/part-of: infergrid
+data:
+  infergrid-alerts.yaml: |
+    groups:
+      - name: infergrid.llmops.rules
+        interval: 15s
+        rules:
+          - alert: VllmKVCacheSaturation
+            expr: (vllm:kv_cache_usage_perc{namespace="infergrid"} or vllm:gpu_cache_usage_perc{namespace="infergrid"}) > 0.90
+            for: 2m
+            labels:
+              severity: warning
+              component: vllm
+            annotations:
+              summary: "vLLM pod {{ $labels.pod }} KV-cache utilization exceeds 90%"
+              description: "KV-cache usage on {{ $labels.pod }} is {{ $value | humanizePercentage }}. Router saturation shedding is active; imminent preemption risk if traffic keeps climbing."
+              runbook_url: "https://github.com/Archer-SN/infergrid/blob/main/docs/runbooks/02-kv-cache-thrashing-and-oom.md"
+
+          - alert: VllmTTFTBreach
+            expr: histogram_quantile(0.99, sum by (le, policy) (rate(infergrid_router_ttft_seconds_bucket[5m]))) > 1.0
+            for: 2m
+            labels:
+              severity: warning
+              component: router
+            annotations:
+              summary: "p99 Time-To-First-Token exceeds 1.0s SLO ({{ $labels.policy }})"
+              description: "p99 TTFT measured by infergrid-router is {{ $value | printf \"%.2f\" }}s over the last 5m."
+              runbook_url: "https://github.com/Archer-SN/infergrid/blob/main/docs/runbooks/04-slo-degradation-triage.md"
+
+          - alert: VllmPreemptionsActive
+            expr: sum by (pod) (rate(vllm:num_preemptions_total{namespace="infergrid"}[5m])) > 0
+            for: 1m
+            labels:
+              severity: critical
+              component: vllm
+            annotations:
+              summary: "vLLM KV-cache preemptions occurring on {{ $labels.pod }}"
+              description: "Active sequences are being preempted and recomputed/swapped at {{ $value | printf \"%.2f\" }}/s on {{ $labels.pod }}."
+              runbook_url: "https://github.com/Archer-SN/infergrid/blob/main/docs/runbooks/02-kv-cache-thrashing-and-oom.md"
+
+          - alert: RouterAllBackendsUnhealthy
+            expr: count(infergrid_router_circuit_breaker_state == 0) == 0 or absent(infergrid_router_circuit_breaker_state == 0)
+            for: 30s
+            labels:
+              severity: critical
+              component: router
+            annotations:
+              summary: "All vLLM backends ejected or unreachable by infergrid-router"
+              description: "Zero vLLM replicas have a closed circuit breaker. /readyz is failing and inference requests are returning 503."
+              runbook_url: "https://github.com/Archer-SN/infergrid/blob/main/docs/runbooks/04-slo-degradation-triage.md"
+
+          - alert: GpuXidErrorDetected
+            expr: increase(DCGM_FI_DEV_XID_ERRORS[5m]) > 0
+            for: 0m
+            labels:
+              severity: critical
+              component: gpu-hardware
+            annotations:
+              summary: "NVIDIA GPU XID hardware/driver error on {{ $labels.Hostname }} GPU {{ $labels.gpu }}"
+              description: "DCGM reported XID error code {{ $value }} on {{ $labels.Hostname }}. Cordon node and inspect dmesg / nvidia-smi."
+              runbook_url: "https://github.com/Archer-SN/infergrid/blob/main/docs/runbooks/01-gpu-node-onboarding.md"
