@@ -1,0 +1,39 @@
+apiVersion: argoproj.io/v1alpha1
+kind: ApplicationSet
+metadata:
+  name: infergrid-environments
+  namespace: argocd
+spec:
+  generators:
+    - list:
+        elements:
+          - env: local-kind
+            overlayPath: k8s/overlays/local-kind
+            cluster: https://kubernetes.default.svc
+            namespace: infergrid
+          - env: gpu-prod
+            overlayPath: k8s/overlays/gpu-prod
+            cluster: https://kubernetes.default.svc
+            namespace: infergrid
+  template:
+    metadata:
+      name: "infergrid-{{env}}"
+      labels:
+        app.kubernetes.io/part-of: infergrid
+        infergrid.io/env: "{{env}}"
+    spec:
+      project: default
+      source:
+        repoURL: https://github.com/Archer-SN/infergrid.git
+        targetRevision: main
+        path: "{{overlayPath}}"
+      destination:
+        server: "{{cluster}}"
+        namespace: "{{namespace}}"
+      syncPolicy:
+        automated:
+          prune: true
+          selfHeal: true
+        syncOptions:
+          - CreateNamespace=true
+          - ServerSideApply=true

@@ -1,0 +1,26 @@
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: infergrid-gpu-prod
+  namespace: argocd
+  annotations:
+    # Wave 2: Deploy vLLM GPU serving + Go KV-aware router (KEDA ScaledObject reconciles in Wave 3).
+    argocd.argoproj.io/sync-wave: "2"
+  finalizers:
+    - resources-finalizer.argocd.argoproj.io
+spec:
+  project: default
+  source:
+    repoURL: https://github.com/Archer-SN/infergrid.git
+    targetRevision: main
+    path: k8s/overlays/gpu-prod
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: infergrid
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true
+    syncOptions:
+      - CreateNamespace=true
+      - ServerSideApply=true
